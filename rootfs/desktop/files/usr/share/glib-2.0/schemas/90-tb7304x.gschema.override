@@ -1,0 +1,19 @@
+# The screen goes off after 2 minutes without touch. On battery the tablet suspends after
+# 3 minutes; on the charger it stays awake. The power button (usr/local/sbin/power-button) locks,
+# turns the screen off and, on battery, suspends.
+[org.gnome.settings-daemon.plugins.power]
+power-button-action='nothing'
+idle-dim=false
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='suspend'
+sleep-inactive-battery-timeout=180
+
+[org.gnome.desktop.session]
+idle-delay=uint32 120
+
+[sm.puri.phoc]
+scale-to-fit=true
+
+# Vibration only: no feedback sounds unless the user picks the full profile in quick settings.
+[org.sigxcpu.feedbackd]
+profile='quiet'

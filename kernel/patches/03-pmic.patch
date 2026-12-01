@@ -1,0 +1,338 @@
+diff --git a/Documentation/devicetree/bindings/soc/mediatek/mediatek,pwrap.yaml b/Documentation/devicetree/bindings/soc/mediatek/mediatek,pwrap.yaml
+index 01a6f3dd5..1b6e6f871 100644
+--- a/Documentation/devicetree/bindings/soc/mediatek/mediatek,pwrap.yaml
++++ b/Documentation/devicetree/bindings/soc/mediatek/mediatek,pwrap.yaml
+@@ -26,6 +26,7 @@ properties:
+       - enum:
+         - mediatek,mt2701-pwrap
+         - mediatek,mt6735-pwrap
++        - mediatek,mt6735m-pwrap
+         - mediatek,mt6765-pwrap
+         - mediatek,mt6779-pwrap
+         - mediatek,mt6797-pwrap
+@@ -90,6 +91,7 @@ allOf:
+             enum:
+               - mediatek,mt2701-pwrap
+               - mediatek,mt6735-pwrap
++              - mediatek,mt6735m-pwrap
+               - mediatek,mt6765-pwrap
+               - mediatek,mt6797-pwrap
+               - mediatek,mt7622-pwrap
+diff --git a/drivers/input/keyboard/mtk-pmic-keys.c b/drivers/input/keyboard/mtk-pmic-keys.c
+index a734710a8..9a852574a 100644
+--- a/drivers/input/keyboard/mtk-pmic-keys.c
++++ b/drivers/input/keyboard/mtk-pmic-keys.c
+@@ -81,12 +81,12 @@ static const struct mtk_pmic_regs mt6323_regs = {
+ static const struct mtk_pmic_regs mt6328_regs = {
+ 	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
+ 		MTK_PMIC_KEYS_REGS(MT6328_TOPSTATUS,
+-		0x2, MT6328_INT_MISC_CON, 0x4, MTK_PMIC_PWRKEY_RST),
++		0x2, MT6328_INT_MISC_CON, 0x4, MTK_PMIC_MT6331_PWRKEY_RST),
+ 	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
+ 		MTK_PMIC_KEYS_REGS(MT6328_TOPSTATUS,
+-		0x4, MT6328_INT_MISC_CON, 0x2, MTK_PMIC_HOMEKEY_RST),
++		0x4, MT6328_INT_MISC_CON, 0x2, MTK_PMIC_MT6331_HOMEKEY_RST),
+ 	.pmic_rst_reg = MT6328_TOP_RST_MISC,
+-	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
++	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
+ };
+ 
+ static const struct mtk_pmic_regs mt6331_regs = {
+diff --git a/drivers/mfd/mt6397-core.c b/drivers/mfd/mt6397-core.c
+index f697d7d13..62daec0de 100644
+--- a/drivers/mfd/mt6397-core.c
++++ b/drivers/mfd/mt6397-core.c
+@@ -44,6 +44,12 @@
+ #define MT6323_PWRC_BASE	0x8000
+ #define MT6323_PWRC_SIZE	0x40
+ 
++/* MT6328 RTC (and BBPU power control in it) has the MT6323 layout */
++#define MT6328_RTC_BASE		0x4000
++#define MT6328_RTC_SIZE		0x3e
++#define MT6328_PWRC_BASE	0x4000
++#define MT6328_PWRC_SIZE	0x40
++
+ static const struct resource mt6323_rtc_resources[] = {
+ 	DEFINE_RES_MEM(MT6323_RTC_BASE, MT6323_RTC_SIZE),
+ 	DEFINE_RES_IRQ(MT6323_IRQ_STATUS_RTC),
+@@ -141,8 +147,22 @@ static const struct mfd_cell mt6323_devs[] = {
+ 	},
+ };
+ 
++static const struct resource mt6328_rtc_resources[] = {
++	DEFINE_RES_MEM(MT6328_RTC_BASE, MT6328_RTC_SIZE),
++	DEFINE_RES_IRQ(MT6328_IRQ_STATUS_RTC),
++};
++
++static const struct resource mt6328_pwrc_resources[] = {
++	DEFINE_RES_MEM(MT6328_PWRC_BASE, MT6328_PWRC_SIZE),
++};
++
+ static const struct mfd_cell mt6328_devs[] = {
+ 	{
++		.name = "mt6323-rtc",
++		.num_resources = ARRAY_SIZE(mt6328_rtc_resources),
++		.resources = mt6328_rtc_resources,
++		.of_compatible = "mediatek,mt6323-rtc",
++	}, {
+ 		.name = "mt6328-regulator",
+ 		.of_compatible = "mediatek,mt6328-regulator"
+ 	}, {
+@@ -150,6 +170,15 @@ static const struct mfd_cell mt6328_devs[] = {
+ 		.num_resources = ARRAY_SIZE(mt6328_keys_resources),
+ 		.resources = mt6328_keys_resources,
+ 		.of_compatible = "mediatek,mt6328-keys"
++	}, {
++		.name = "mt6323-pwrc",
++		.num_resources = ARRAY_SIZE(mt6328_pwrc_resources),
++		.resources = mt6328_pwrc_resources,
++	}, {
++		.name = "mt6328-led",
++	}, {
++		.name = "mt6328-battery",
++		.of_compatible = "mediatek,mt6328-battery",
+ 	},
+ };
+ 
+diff --git a/drivers/regulator/mt6328-regulator.c b/drivers/regulator/mt6328-regulator.c
+index b7ea46b2b..260f4a68b 100644
+--- a/drivers/regulator/mt6328-regulator.c
++++ b/drivers/regulator/mt6328-regulator.c
+@@ -317,7 +317,7 @@ static struct mt6328_regulator_info mt6328_regulators[] = {
+ 		buck_volt_range1, MT6328_VPA_CON9, MT6328_VPA_CON11, 0x3f,
+ 		MT6328_VPA_CON12, MT6328_VPA_CON7),
+ 	MT6328_BUCK("buck_vproc", VPROC, 600000, 1393750, 6250,
+-		buck_volt_range2, MT6328_VPROC_CON9, MT6328_VPA_CON11, 0x7f,
++		buck_volt_range2, MT6328_VPROC_CON9, MT6328_VPROC_CON11, 0x7f,
+ 		MT6328_VPROC_CON12, MT6328_VPROC_CON7),
+ 	MT6328_BUCK("buck_vcore1", VCORE1, 600000, 1393750, 6250,
+ 		buck_volt_range2, MT6328_VCORE1_CON9, MT6328_VCORE1_CON11, 0x7f,
+@@ -395,11 +395,8 @@ static struct mt6328_regulator_info mt6328_regulators[] = {
+ 	MT6328_LDO_TABLE("ldo_vcamio", VCAMIO, ldo_volt_table13,
+ 		MT6328_VCAMIO_CON0, 1, MT6328_SLDO_ANA_CON7, 0x30,
+ 		MT6328_VCAMIO_CON0, BIT(0)),
+-	MT6328_LDO_TABLE("ldo_vcamio", VCAMIO, ldo_volt_table13,
+-		MT6328_VCAMIO_CON0, 1, MT6328_SLDO_ANA_CON7, 0x30,
+-		MT6328_VCAMIO_CON0, BIT(0)),
+ 	MT6328_LDO_RANGE("ldo_vsram", VSRAM, 700000, 1493750, 6250,
+-		ldo_volt_range1, MT6328_VSRAM_CON9, 1, MT6328_SLDO_ANA_CON9,
++		ldo_volt_range1, MT6328_LDO_VSRAM_CON0, 1, MT6328_SLDO_ANA_CON9,
+ 		0x7f, MT6328_LDO_VSRAM_CON0, BIT(0)),
+ 	MT6328_LDO_TABLE("ldo_vm", VM, ldo_volt_table14,
+ 		MT6328_VM_CON0, 1, MT6328_SLDO_ANA_CON0, 0x3,
+diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
+index 29be4d017..fd036e0d3 100644
+--- a/drivers/soc/mediatek/mtk-pmic-wrap.c
++++ b/drivers/soc/mediatek/mtk-pmic-wrap.c
+@@ -749,6 +749,157 @@ static int mt6735_regs[] = {
+ 	[PWRAP_MD_ADC_STA2] =			0x248,
+ };
+ 
++/*
++ * MT6735M has no WACS3 channel: compared with MT6735 the WACS3 block
++ * (0xac-0xbc) is missing and every register after it sits 0x14 lower.
++ * Checked against the stock kernel (INT_CLR at 0xb8) and the values the
++ * bootloader leaves in INT_EN, TIMER_EN, WDT_UNIT and WDT_SRC_EN.
++ */
++static int mt6735m_regs[] = {
++	[PWRAP_MUX_SEL] =			0x0,
++	[PWRAP_WRAP_EN] =			0x4,
++	[PWRAP_DIO_EN] =			0x8,
++	[PWRAP_SIDLY] =				0xc,
++	[PWRAP_RDDMY] =				0x10,
++	[PWRAP_SI_CK_CON] =			0x14,
++	[PWRAP_CSHEXT_WRITE] =			0x18,
++	[PWRAP_CSHEXT_READ] =			0x1c,
++	[PWRAP_CSLEXT_START] =			0x20,
++	[PWRAP_CSLEXT_END] =			0x24,
++	[PWRAP_STAUPD_PRD] =			0x28,
++	[PWRAP_STAUPD_GRPEN] =			0x2c,
++	[PWRAP_EINT_STA0_ADR] =			0x30,
++	[PWRAP_EINT_STA1_ADR] =			0x34,
++	[PWRAP_STA] =				0x38,
++	[PWRAP_CLR] =				0x3c,
++	[PWRAP_STAUPD_MAN_TRIG] =		0x40,
++	[PWRAP_STAUPD_STA] =			0x44,
++	[PWRAP_WRAP_STA] =			0x48,
++	[PWRAP_HARB_INIT] =			0x4c,
++	[PWRAP_HARB_HPRIO] =			0x50,
++	[PWRAP_HIPRIO_ARB_EN] =			0x54,
++	[PWRAP_HARB_STA0] =			0x58,
++	[PWRAP_HARB_STA1] =			0x5c,
++	[PWRAP_MAN_EN] =			0x60,
++	[PWRAP_MAN_CMD] =			0x64,
++	[PWRAP_MAN_RDATA] =			0x68,
++	[PWRAP_MAN_VLDCLR] =			0x6c,
++	[PWRAP_WACS0_EN] =			0x70,
++	[PWRAP_INIT_DONE0] =			0x74,
++	[PWRAP_WACS0_CMD] =			0x78,
++	[PWRAP_WACS0_RDATA] =			0x7c,
++	[PWRAP_WACS0_VLDCLR] =			0x80,
++	[PWRAP_WACS1_EN] =			0x84,
++	[PWRAP_INIT_DONE1] =			0x88,
++	[PWRAP_WACS1_CMD] =			0x8c,
++	[PWRAP_WACS1_RDATA] =			0x90,
++	[PWRAP_WACS1_VLDCLR] =			0x94,
++	[PWRAP_WACS2_EN] =			0x98,
++	[PWRAP_INIT_DONE2] =			0x9c,
++	[PWRAP_WACS2_CMD] =			0xa0,
++	[PWRAP_WACS2_RDATA] =			0xa4,
++	[PWRAP_WACS2_VLDCLR] =			0xa8,
++	[PWRAP_INT_EN] =			0xac,
++	[PWRAP_INT_FLG_RAW] =			0xb0,
++	[PWRAP_INT_FLG] =			0xb4,
++	[PWRAP_INT_CLR] =			0xb8,
++	[PWRAP_SIG_ADR] =			0xbc,
++	[PWRAP_SIG_MODE] =			0xc0,
++	[PWRAP_SIG_VALUE] =			0xc4,
++	[PWRAP_SIG_ERRVAL] =			0xc8,
++	[PWRAP_CRC_EN] =			0xcc,
++	[PWRAP_TIMER_EN] =			0xd0,
++	[PWRAP_TIMER_STA] =			0xd4,
++	[PWRAP_WDT_UNIT] =			0xd8,
++	[PWRAP_WDT_SRC_EN] =			0xdc,
++	[PWRAP_WDT_FLG] =			0xe0,
++	[PWRAP_DEBUG_INT_SEL] =			0xe4,
++	[PWRAP_DVFS_ADR0] =			0xe8,
++	[PWRAP_DVFS_WDATA0] =			0xec,
++	[PWRAP_DVFS_ADR1] =			0xf0,
++	[PWRAP_DVFS_WDATA1] =			0xf4,
++	[PWRAP_DVFS_ADR2] =			0xf8,
++	[PWRAP_DVFS_WDATA2] =			0xfc,
++	[PWRAP_DVFS_ADR3] =			0x100,
++	[PWRAP_DVFS_WDATA3] =			0x104,
++	[PWRAP_DVFS_ADR4] =			0x108,
++	[PWRAP_DVFS_WDATA4] =			0x10c,
++	[PWRAP_DVFS_ADR5] =			0x110,
++	[PWRAP_DVFS_WDATA5] =			0x114,
++	[PWRAP_DVFS_ADR6] =			0x118,
++	[PWRAP_DVFS_WDATA6] =			0x11c,
++	[PWRAP_DVFS_ADR7] =			0x120,
++	[PWRAP_DVFS_WDATA7] =			0x124,
++	[PWRAP_DVFS_ADR8] =			0x128,
++	[PWRAP_DVFS_WDATA8] =			0x12c,
++	[PWRAP_DVFS_ADR9] =			0x130,
++	[PWRAP_DVFS_WDATA9] =			0x134,
++	[PWRAP_DVFS_ADR10] =			0x138,
++	[PWRAP_DVFS_WDATA10] =			0x13c,
++	[PWRAP_DVFS_ADR11] =			0x140,
++	[PWRAP_DVFS_WDATA11] =			0x144,
++	[PWRAP_DVFS_ADR12] =			0x148,
++	[PWRAP_DVFS_WDATA12] =			0x14c,
++	[PWRAP_DVFS_ADR13] =			0x150,
++	[PWRAP_DVFS_WDATA13] =			0x154,
++	[PWRAP_DVFS_ADR14] =			0x158,
++	[PWRAP_DVFS_WDATA14] =			0x15c,
++	[PWRAP_DVFS_ADR15] =			0x160,
++	[PWRAP_DVFS_WDATA15] =			0x164,
++	[PWRAP_SPMINF_STA] =			0x168,
++	[PWRAP_CIPHER_KEY_SEL] =		0x16c,
++	[PWRAP_CIPHER_IV_SEL] =			0x170,
++	[PWRAP_CIPHER_EN] =			0x174,
++	[PWRAP_CIPHER_RDY] =			0x178,
++	[PWRAP_CIPHER_MODE] =			0x17c,
++	[PWRAP_CIPHER_SWRST] =			0x180,
++	[PWRAP_DCM_EN] =			0x184,
++	[PWRAP_DCM_DBC_PRD] =			0x188,
++	[PWRAP_EXT_CK] =			0x18c,
++	[PWRAP_ADC_CMD_ADDR] =			0x190,
++	[PWRAP_PWRAP_ADC_CMD] =			0x194,
++	[PWRAP_ADC_RDATA_ADDR] =		0x198,
++	[PWRAP_GPS_STA] =			0x19c,
++	[PWRAP_SW_RST] =			0x1a0,
++	[PWRAP_MD_ADC_RDATA_ADDR_LATEST] =	0x1a4,
++	[PWRAP_MD_ADC_RDATA_ADDR_WP] =		0x1a8,
++	[PWRAP_MD_ADC_RDATA_ADDR_R0] =		0x1ac,
++	[PWRAP_MD_ADC_RDATA_ADDR_R1] =		0x1b0,
++	[PWRAP_MD_ADC_RDATA_ADDR_R2] =		0x1b4,
++	[PWRAP_MD_ADC_RDATA_ADDR_R3] =		0x1b8,
++	[PWRAP_MD_ADC_RDATA_ADDR_R4] =		0x1bc,
++	[PWRAP_MD_ADC_RDATA_ADDR_R5] =		0x1c0,
++	[PWRAP_MD_ADC_RDATA_ADDR_R6] =		0x1c4,
++	[PWRAP_MD_ADC_RDATA_ADDR_R7] =		0x1c8,
++	[PWRAP_MD_ADC_RDATA_ADDR_R8] =		0x1cc,
++	[PWRAP_MD_ADC_RDATA_ADDR_R9] =		0x1d0,
++	[PWRAP_MD_ADC_RDATA_ADDR_R10] =		0x1d4,
++	[PWRAP_MD_ADC_RDATA_ADDR_R11] =		0x1d8,
++	[PWRAP_MD_ADC_RDATA_ADDR_R12] =		0x1dc,
++	[PWRAP_MD_ADC_RDATA_ADDR_R13] =		0x1e0,
++	[PWRAP_MD_ADC_RDATA_ADDR_R14] =		0x1e4,
++	[PWRAP_MD_ADC_RDATA_ADDR_R15] =		0x1e8,
++	[PWRAP_MD_ADC_RDATA_ADDR_R16] =		0x1ec,
++	[PWRAP_MD_ADC_RDATA_ADDR_R17] =		0x1f0,
++	[PWRAP_MD_ADC_RDATA_ADDR_R18] =		0x1f4,
++	[PWRAP_MD_ADC_RDATA_ADDR_R19] =		0x1f8,
++	[PWRAP_MD_ADC_RDATA_ADDR_R20] =		0x1fc,
++	[PWRAP_MD_ADC_RDATA_ADDR_R21] =		0x200,
++	[PWRAP_MD_ADC_RDATA_ADDR_R22] =		0x204,
++	[PWRAP_MD_ADC_RDATA_ADDR_R23] =		0x208,
++	[PWRAP_MD_ADC_RDATA_ADDR_R24] =		0x20c,
++	[PWRAP_MD_ADC_RDATA_ADDR_R25] =		0x210,
++	[PWRAP_MD_ADC_RDATA_ADDR_R26] =		0x214,
++	[PWRAP_MD_ADC_RDATA_ADDR_R27] =		0x218,
++	[PWRAP_MD_ADC_RDATA_ADDR_R28] =		0x21c,
++	[PWRAP_MD_ADC_RDATA_ADDR_R29] =		0x220,
++	[PWRAP_MD_ADC_RDATA_ADDR_R30] =		0x224,
++	[PWRAP_MD_ADC_RDATA_ADDR_R31] =		0x228,
++	[PWRAP_MD_ADC_STA0] =			0x22c,
++	[PWRAP_MD_ADC_STA1] =			0x230,
++	[PWRAP_MD_ADC_STA2] =			0x234,
++};
++
+ static int mt6765_regs[] = {
+ 	[PWRAP_MUX_SEL] =		0x0,
+ 	[PWRAP_WRAP_EN] =		0x4,
+@@ -2232,6 +2383,19 @@ static const struct pmic_wrapper_type pwrap_mt6735 = {
+ 	.init_soc_specific = NULL,
+ };
+ 
++static const struct pmic_wrapper_type pwrap_mt6735m = {
++	.regs = mt6735m_regs,
++	.type = PWRAP_MT6735,
++	.arb_en_all = 0xff,
++	/* Same masks as the bootloader; DCM is left as the bootloader set it */
++	.int_en_all = 0xfffffbfb,
++	.spi_w = PWRAP_MAN_CMD_SPI_WRITE,
++	.wdt_src = 0xfffffbff,
++	.caps = PWRAP_CAP_RESET,
++	.init_reg_clock = pwrap_common_init_reg_clock,
++	.init_soc_specific = NULL,
++};
++
+ static const struct pmic_wrapper_type pwrap_mt6765 = {
+ 	.regs = mt6765_regs,
+ 	.type = PWRAP_MT6765,
+@@ -2376,6 +2540,7 @@ static struct pmic_wrapper_type pwrap_mt8186 = {
+ static const struct of_device_id of_pwrap_match_tbl[] = {
+ 	{ .compatible = "mediatek,mt2701-pwrap", .data = &pwrap_mt2701 },
+ 	{ .compatible = "mediatek,mt6735-pwrap", .data = &pwrap_mt6735 },
++	{ .compatible = "mediatek,mt6735m-pwrap", .data = &pwrap_mt6735m },
+ 	{ .compatible = "mediatek,mt6765-pwrap", .data = &pwrap_mt6765 },
+ 	{ .compatible = "mediatek,mt6779-pwrap", .data = &pwrap_mt6779 },
+ 	{ .compatible = "mediatek,mt6797-pwrap", .data = &pwrap_mt6797 },
+diff --git a/include/linux/mfd/mt6328/core.h b/include/linux/mfd/mt6328/core.h
+index 9a08aed72..c46896346 100644
+--- a/include/linux/mfd/mt6328/core.h
++++ b/include/linux/mfd/mt6328/core.h
+@@ -16,17 +16,17 @@ enum mt6328_irq_status_numbers {
+ 	MT6328_IRQ_STATUS_THR_L,
+ 	MT6328_IRQ_STATUS_BAT_H,
+ 	MT6328_IRQ_STATUS_BAT_L,
+-	MT6328_IRQ_STATUS_RTC,
++	MT6328_IRQ_STATUS_RTC = 9,
+ 	MT6328_IRQ_STATUS_AUDIO,
+-	MT6328_IRQ_STATUS_ACCDET,
++	MT6328_IRQ_STATUS_ACCDET = 12,
+ 	MT6328_IRQ_STATUS_ACCDET_EINT,
+ 	MT6328_IRQ_STATUS_ACCDET_NEGV,
+ 	MT6328_IRQ_STATUS_NI_LBAT_INT,
+ 	MT6328_IRQ_STATUS_VPROC_OC = 16,
+ 	MT6328_IRQ_STATUS_VSYS_OC,
+ 	MT6328_IRQ_STATUS_VLTE_OC,
+-	MT6328_IRQ_STATUS_VCORE_OC,
+-	MT6328_IRQ_STATUS_VPA_OC,
++	MT6328_IRQ_STATUS_VCORE_OC = 21,
++	MT6328_IRQ_STATUS_VPA_OC = 24,
+ 	MT6328_IRQ_STATUS_LDO_OC,
+ 	MT6328_IRQ_STATUS_BAT2_H,
+ 	MT6328_IRQ_STATUS_BAT2_L,

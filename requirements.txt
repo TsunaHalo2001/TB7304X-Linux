@@ -1,0 +1,2 @@
+# Only flash.py needs this; build.py uses the standard library.
+mtkclient @ git+https://github.com/bkerler/mtkclient.git@cd25cf9

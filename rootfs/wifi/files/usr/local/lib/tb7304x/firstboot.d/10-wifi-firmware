@@ -1,0 +1,22 @@
+#!/bin/sh
+# Copy the Wi-Fi firmware and this tablet's calibration/MAC from its own stock partitions.
+# debugfs only reads them, nothing on those partitions is changed.
+SYSTEM=/dev/mmcblk0p20
+NVDATA=/dev/mmcblk0p18
+FW=/lib/firmware
+fail() { echo "tb7304x wifi firmware: $*; Wi-Fi will not work" > /dev/kmsg; exit 1; }
+
+mkdir -p $FW/nvram $FW/mediatek
+get() { debugfs -R "dump $2 $3" "$1" 2>/dev/null; [ -s "$3" ] || { rm -f "$3"; fail "$2 not found on $1"; }; }
+
+for f in WIFI_RAM_CODE_6735 ROMv2_lm_patch_1_0_hdr.bin ROMv2_lm_patch_1_1_hdr.bin WMT_SOC.cfg; do
+	[ -s "$FW/$f" ] || get $SYSTEM /vendor/firmware/$f $FW/$f
+done
+for f in WIFI WIFI_CUSTOM; do
+	get $NVDATA /APCFG/APRDEB/$f $FW/nvram/$f
+done
+ln -sf $FW/WIFI_RAM_CODE_6735 $FW/WIFI_RAM_CODE
+ln -sf $FW/WIFI_RAM_CODE_6735 $FW/WIFI_RAM_CODE_SOC
+ln -sf ../WIFI_RAM_CODE_6735 $FW/mediatek/WIFI_RAM_CODE_6735
+ln -sf ../WMT_SOC.cfg $FW/mediatek/WMT_SOC.cfg
+[ -e /etc/firmware ] || ln -s $FW /etc/firmware

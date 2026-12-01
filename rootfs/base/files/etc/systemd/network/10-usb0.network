@@ -1,0 +1,10 @@
+[Match]
+Name=usb0
+
+[Network]
+Address=192.168.42.2/24
+
+[Route]
+# USB tethering stays as a fallback default route; Wi-Fi (metric 600) wins when connected
+Gateway=192.168.42.1
+Metric=1024

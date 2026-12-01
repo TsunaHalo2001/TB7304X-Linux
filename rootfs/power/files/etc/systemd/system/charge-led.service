@@ -1,0 +1,10 @@
+[Unit]
+Description=Indicator LED follows USB and full battery
+
+[Service]
+ExecStart=/usr/local/sbin/charge-led
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

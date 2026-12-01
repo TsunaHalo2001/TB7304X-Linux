@@ -1,0 +1,5 @@
+systemd-networkd.service
+systemd-timesyncd.service
+ssh.service
+tb7304x-firstboot.service
+resize-rootfs.service

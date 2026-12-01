@@ -1,0 +1,16 @@
+#!/bin/sh
+# Carry the counted battery charge across reboots (mt6328 battery driver).
+# save: store charge_now; restore: write it back, the driver refuses it if the voltage disagrees.
+B=/sys/class/power_supply/battery/charge_now
+F=/var/lib/tb7304x/battery-charge
+case "$1" in
+save)
+	c=$(cat $B) || exit 1
+	mkdir -p ${F%/*}
+	echo "$c" > $F.tmp && mv $F.tmp $F ;;
+restore)
+	[ -s $F ] || exit 0
+	echo "$(cat $F)" > $B 2>/dev/null || echo "saved charge $(cat $F) uAh refused, starting from the voltage"
+	exit 0 ;;
+*) echo "usage: $0 save|restore"; exit 2 ;;
+esac

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Power key: one press locks, turns the screen off and suspends; the next press wakes it.
+
+On battery the tablet suspends right after the screen goes off. On the charger, or while an app
+asks GNOME not to suspend (music playing), only the screen goes off; once on battery and no app
+objects, it suspends then. The key press that wakes the tablet is ignored, so it doesn't turn the
+screen straight off again. Touch is grabbed while dark, so the dark screen ignores it.
+"""
+import fcntl
+import glob
+import os
+import select
+import struct
+import subprocess
+import time
+
+EVENT = struct.Struct("qqHHi")
+EV_KEY, KEY_POWER = 1, 116
+EVIOCGRAB = 0x40044590
+BL_POWER = "/sys/class/backlight/backlight/bl_power"
+ACTIVE = ["gdbus", "call", "--session", "-d", "org.gnome.ScreenSaver", "-o", "/org/gnome/ScreenSaver",
+          "-m", "org.gnome.ScreenSaver.GetActive"]
+POWER_SAVE = ["gdbus", "call", "--session", "-d", "org.gnome.Mutter.DisplayConfig", "-o",
+              "/org/gnome/Mutter/DisplayConfig", "-m", "org.freedesktop.DBus.Properties.Set",
+              "org.gnome.Mutter.DisplayConfig", "PowerSaveMode"]
+# 4 = suspend
+INHIBITED = ["gdbus", "call", "--session", "-d", "org.gnome.SessionManager", "-o",
+             "/org/gnome/SessionManager", "-m", "org.gnome.SessionManager.IsInhibited", "4"]
+SUSPEND = ["gdbus", "call", "--system", "-d", "org.freedesktop.login1", "-o", "/org/freedesktop/login1",
+           "-m", "org.freedesktop.login1.Manager.Suspend", "false"]
+SLEEP_SIGNALS = ["gdbus", "monitor", "--system", "-d", "org.freedesktop.login1", "-o",
+                 "/org/freedesktop/login1"]
+KEYS_NAME = "mtk-pmic-keys"
+TOUCH_NAME = "Goodix Capacitive TouchScreen"
+# Waiting for suspend: Wi-Fi is switched off first, which takes about 5 s
+SUSPEND_WAIT = 30
+# Ignore the key press that woke the tablet
+WAKE_IGNORE = 1.5
+LOCK_WAIT = 5.0
+POLL_WAIT = 0.25
+CHECK = 5
+
+
+def run_stdout(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+def backlight(on):
+    with open(BL_POWER, "w") as f:
+        f.write("0" if on else "4")
+
+
+def on_charger():
+    for path in glob.glob("/sys/class/power_supply/*/online"):
+        try:
+            with open(path) as f:
+                if f.read().strip() == "1":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def find_input_device(target_name):
+    for path in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            with open(path) as f:
+                if f.read().strip() == target_name:
+                    return "/dev/input/" + path.split("/")[4]
+        except OSError:
+            pass
+    return None
+
+
+class Screen:
+    def __init__(self):
+        touch_path = find_input_device(TOUCH_NAME)
+        self.touch = open(touch_path, "rb", buffering=0) if touch_path else None
+        self.dark = False
+        self.sleeping = False
+        self.suspend_asked = 0.0
+        self.woke = 0.0
+        self.off_at = 0.0
+
+    def _grab_touch(self, grab):
+        if self.touch is not None:
+            try:
+                fcntl.ioctl(self.touch, EVIOCGRAB, 1 if grab else 0)
+            except OSError:
+                pass
+
+    def off(self):
+        # Phosh locks when the display goes off. Asking it to lock as well can race with that and
+        # build a second lock screen, which stays after unlocking and hangs at "Checking..."
+        if "true" not in run_stdout(ACTIVE):
+            run_stdout(POWER_SAVE + ["<3>"])
+        self._grab_touch(True)
+        backlight(False)
+        self.dark = True
+        self.off_at = time.monotonic()
+
+    def on(self):
+        # Phosh may have really switched the display off
+        run_stdout(POWER_SAVE + ["<0>"])
+        self._grab_touch(False)
+        backlight(True)
+        self.dark = False
+
+    def maybe_suspend(self):
+        now = time.monotonic()
+        if not self.dark or self.sleeping or now - self.suspend_asked < SUSPEND_WAIT:
+            return
+        # Wait for Phosh to finish locking before PrepareForSleep(true) fires, otherwise Phosh 0.24
+        # can enter lockscreen_lock() a second time while the display-off lock is still building.
+        if "true" not in run_stdout(ACTIVE) and now - self.off_at < LOCK_WAIT:
+            return
+        if on_charger() or "true" in run_stdout(INHIBITED):
+            return
+        self.suspend_asked = now
+        run_stdout(SUSPEND)
+
+    def suspending(self):
+        self.sleeping = True
+
+    def resumed(self):
+        self.sleeping = False
+        self.suspend_asked = 0.0
+        self.woke = time.monotonic()
+        if self.dark:
+            self.on()
+
+
+def main():
+    keys_path = find_input_device(KEYS_NAME)
+    if keys_path is None:
+        raise SystemExit("power key device not found")
+    screen = Screen()
+    keys = os.open(keys_path, os.O_RDONLY)
+    monitor = subprocess.Popen(SLEEP_SIGNALS, stdout=subprocess.PIPE, text=True, bufsize=1)
+    last = 0.0
+    while True:
+        waiting_lock = screen.dark and not screen.sleeping and screen.suspend_asked == 0.0
+        ready, _, _ = select.select([keys, monitor.stdout], [], [], POLL_WAIT if waiting_lock else CHECK)
+        if monitor.stdout in ready:
+            line = monitor.stdout.readline()
+            if not line:
+                raise SystemExit("gdbus monitor exited")
+            if "PrepareForSleep" in line:
+                if "true" in line:
+                    screen.suspending()
+                elif "false" in line:
+                    screen.resumed()
+        if keys in ready:
+            _, _, kind, code, value = EVENT.unpack(os.read(keys, EVENT.size))
+            now = time.monotonic()
+            if (kind, code, value) == (EV_KEY, KEY_POWER, 1) and now - last >= 0.5 \
+                    and not screen.sleeping and now - screen.woke >= WAKE_IGNORE:
+                last = now
+                if screen.dark:
+                    screen.suspend_asked = 0.0
+                    screen.on()
+                else:
+                    screen.off()
+        screen.maybe_suspend()
+
+
+if __name__ == "__main__":
+    main()

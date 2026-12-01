@@ -1,0 +1,22 @@
+#!/bin/sh
+# Play an H.264 video with the hardware decoder (mt6735-vdec), zero copy to the compositor:
+# v4l2slh264dec outputs NV12 dma-bufs, dmabuftag marks them for waylandsink, the compositor
+# GPU converts and scales. The decoder is linked statically: in playbin/decodebin it
+# negotiates before its output is linked and then copies every frame (GStreamer 1.22).
+# usage: play-video FILE        PLAY_AUDIO=1 play-video FILE  (audio track needed)
+# Ctrl+C stops.
+f=$(readlink -f "$1") || exit 1
+case "${f##*.}" in
+	mp4|MP4|m4v|mov|MOV|3gp) demux=qtdemux ;;
+	mkv|MKV|webm) demux=matroskademux ;;
+	ts|TS|m2ts|mts) demux=tsdemux ;;
+	h264|264|avc|jsv|26l) demux= ;;
+	*) echo "unknown container: $f" >&2; exit 1 ;;
+esac
+VS="v4l2slh264dec ! dmabuftag ! queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 ! waylandsink fullscreen=true"
+if [ -z "$demux" ]; then
+	exec gst-launch-1.0 -e filesrc location="$f" ! h264parse ! $VS
+fi
+AUD=
+[ "${PLAY_AUDIO:-0}" = 1 ] && AUD="d.audio_0 ! queue ! decodebin ! audioconvert ! audioresample ! autoaudiosink"
+exec gst-launch-1.0 -e filesrc location="$f" ! $demux name=d d.video_0 ! queue ! h264parse ! $VS $AUD

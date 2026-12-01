@@ -1,0 +1,33 @@
+# Which patch each changed kernel path belongs to; the longest match wins. Used by tools/export_patches.py.
+# Order in this file is the order patches are applied.
+board      arch/arm64/boot/dts/mediatek/
+pinctrl    drivers/pinctrl/mediatek/
+pmic       drivers/soc/mediatek/mtk-pmic-wrap.c
+pmic       drivers/mfd/
+pmic       include/linux/mfd/
+pmic       drivers/regulator/
+pmic       drivers/input/keyboard/mtk-pmic-keys.c
+pmic       Documentation/devicetree/bindings/soc/mediatek/mediatek,pwrap.yaml
+power      drivers/power/supply/
+power      drivers/power/reset/
+power      drivers/leds/
+dcm        drivers/soc/mediatek/
+display    drivers/gpu/drm/
+display    drivers/soc/mediatek/mtk-mutex.c
+cpu        arch/arm64/kernel/
+cpu        drivers/cpufreq/
+cpu        drivers/cpuidle/
+workarounds drivers/base/power/domain.c
+workarounds drivers/clk/clk.c
+workarounds drivers/mmc/host/mtk-sd.c
+workarounds drivers/usb/gadget/function/u_ether.c
+workarounds drivers/watchdog/mtk_wdt.c
+wifi       drivers/misc/
+gpu        drivers/clk/mediatek/clk-mt6735-apmixedsys.c
+gpu        drivers/clk/mediatek/clk-mt6735-topckgen.c
+gpu        drivers/thermal/
+audio      sound/
+vdec       drivers/media/platform/mediatek/
+camera     drivers/media/i2c/
+camera     drivers/media/platform/mediatek/cam-mt6735/
+camera     drivers/clk/mediatek/clk-mt6735-imgsys.c

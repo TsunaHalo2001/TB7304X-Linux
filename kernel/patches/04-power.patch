@@ -1,0 +1,1075 @@
+diff --git a/drivers/leds/Kconfig b/drivers/leds/Kconfig
+index 499d0f215..b181e6662 100644
+--- a/drivers/leds/Kconfig
++++ b/drivers/leds/Kconfig
+@@ -236,6 +236,11 @@ config LEDS_MIKROTIK_RB532
+ 	  This option enables support for the so called "User LED" of
+ 	  Mikrotik's Routerboard 532.
+ 
++config LEDS_MT6328
++	tristate "Indicator LED on the Mediatek MT6328 PMIC"
++	depends on LEDS_CLASS
++	depends on MFD_MT6397
++
+ config LEDS_MT6323
+ 	tristate "LED Support for Mediatek MT6323 PMIC"
+ 	depends on LEDS_CLASS
+diff --git a/drivers/leds/Makefile b/drivers/leds/Makefile
+index 4fd2f92cd..334ee0b9c 100644
+--- a/drivers/leds/Makefile
++++ b/drivers/leds/Makefile
+@@ -62,6 +62,7 @@ obj-$(CONFIG_LEDS_MIKROTIK_RB532)	+= leds-rb532.o
+ obj-$(CONFIG_LEDS_MLXCPLD)		+= leds-mlxcpld.o
+ obj-$(CONFIG_LEDS_MLXREG)		+= leds-mlxreg.o
+ obj-$(CONFIG_LEDS_MT6323)		+= leds-mt6323.o
++obj-$(CONFIG_LEDS_MT6328)		+= leds-mt6328.o
+ obj-$(CONFIG_LEDS_NET48XX)		+= leds-net48xx.o
+ obj-$(CONFIG_LEDS_NETXBIG)		+= leds-netxbig.o
+ obj-$(CONFIG_LEDS_NIC78BX)		+= leds-nic78bx.o
+diff --git a/drivers/leds/leds-mt6328.c b/drivers/leds/leds-mt6328.c
+new file mode 100644
+index 000000000..c8ab06e42
+--- /dev/null
++++ b/drivers/leds/leds-mt6328.c
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Indicator LED on the MT6328 PMIC, wired to current sink 0.
++ *
++ * The bootloader programs the sink's current and duty, and only switches it on when USB power
++ * started the tablet. Linux only needs the enable bit.
++ */
++
++#include <linux/leds.h>
++#include <linux/mfd/mt6397/core.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++
++#define MT6328_ISINK_EN_CTRL	0x0828
++#define MT6328_ISINK_CH0_EN	BIT(0)
++
++struct mt6328_led {
++	struct led_classdev cdev;
++	struct regmap *regmap;
++};
++
++static int mt6328_led_set(struct led_classdev *cdev, enum led_brightness brightness)
++{
++	struct mt6328_led *led = container_of(cdev, struct mt6328_led, cdev);
++
++	return regmap_update_bits(led->regmap, MT6328_ISINK_EN_CTRL, MT6328_ISINK_CH0_EN,
++				  brightness ? MT6328_ISINK_CH0_EN : 0);
++}
++
++static int mt6328_led_probe(struct platform_device *pdev)
++{
++	struct mt6397_chip *chip = dev_get_drvdata(pdev->dev.parent);
++	struct power_supply *charger;
++	struct mt6328_led *led;
++	int ret;
++
++	led = devm_kzalloc(&pdev->dev, sizeof(*led), GFP_KERNEL);
++	if (!led)
++		return -ENOMEM;
++
++	led->regmap = chip->regmap;
++	led->cdev.name = "indicator";
++	led->cdev.max_brightness = 1;
++	led->cdev.brightness_set_blocking = mt6328_led_set;
++	led->cdev.default_trigger = "sm5414-charger-online";
++
++	ret = devm_led_classdev_register(&pdev->dev, &led->cdev);
++	if (ret)
++		return ret;
++
++	/* The trigger only acts on changes, and the charger may have reported its state already */
++	charger = power_supply_get_by_name("sm5414-charger");
++	if (charger) {
++		power_supply_changed(charger);
++		power_supply_put(charger);
++	}
++
++	return 0;
++}
++
++static struct platform_driver mt6328_led_driver = {
++	.probe = mt6328_led_probe,
++	.driver = {
++		.name = "mt6328-led",
++	},
++};
++module_platform_driver(mt6328_led_driver);
++
++MODULE_DESCRIPTION("MT6328 PMIC indicator LED");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:mt6328-led");
+diff --git a/drivers/power/reset/mt6323-poweroff.c b/drivers/power/reset/mt6323-poweroff.c
+index d90e76fcb..bf3df0b7e 100644
+--- a/drivers/power/reset/mt6323-poweroff.c
++++ b/drivers/power/reset/mt6323-poweroff.c
+@@ -12,6 +12,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/reboot.h>
+ #include <linux/mfd/mt6397/core.h>
+ #include <linux/mfd/mt6397/rtc.h>
+ 
+@@ -43,7 +44,12 @@ static void mt6323_do_pwroff(void)
+ 	/* Wait some time until system down, otherwise, notice with a warn */
+ 	mdelay(1000);
+ 
+-	WARN_ONCE(1, "Unable to power off system\n");
++	/*
++	 * USB power keeps the PMIC on. Halting here would leave a dead system that the power key
++	 * can't wake, so restart: the same thing the bootloader does when USB is plugged in.
++	 */
++	pr_emerg("USB power is keeping the system on, restarting\n");
++	emergency_restart();
+ }
+ 
+ static int mt6323_pwrc_probe(struct platform_device *pdev)
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 0bbfe6a7c..a2f856223 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -785,6 +785,22 @@ config BATTERY_RT5033
+ 	  The fuelgauge calculates and determines the battery state of charge
+ 	  according to battery open circuit voltage.
+ 
++config BATTERY_MT6328
++	tristate "MediaTek MT6328 PMIC battery voltage"
++	depends on MFD_MT6397
++	help
++	  Say Y to report the battery voltage measured by the MT6328 PMIC
++	  AUXADC (BATSNS) as a power_supply battery.
++
++config CHARGER_SM5414
++	tristate "Silicon Mitus SM5414 charger driver"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Say Y to enable support for the Silicon Mitus SM5414 switching
++	  battery charger, found on MediaTek MT6735 tablets such as the
++	  Lenovo Tab 7 (TB-7304X).
++
+ config CHARGER_RT9455
+ 	tristate "Richtek RT9455 battery charger driver"
+ 	depends on I2C
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 0ee8653e8..0a7de80ca 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -56,6 +56,8 @@ obj-$(CONFIG_BATTERY_MAX17042)	+= max17042_battery.o
+ obj-$(CONFIG_BATTERY_MAX1721X)	+= max1721x_battery.o
+ obj-$(CONFIG_BATTERY_Z2)	+= z2_battery.o
+ obj-$(CONFIG_BATTERY_RT5033)	+= rt5033_battery.o
++obj-$(CONFIG_BATTERY_MT6328)	+= mt6328_battery.o
++obj-$(CONFIG_CHARGER_SM5414)	+= sm5414_charger.o
+ obj-$(CONFIG_CHARGER_RT9455)	+= rt9455_charger.o
+ obj-$(CONFIG_BATTERY_S3C_ADC)	+= s3c_adc_battery.o
+ obj-$(CONFIG_BATTERY_TWL4030_MADC)	+= twl4030_madc_battery.o
+diff --git a/drivers/power/supply/mt6328_battery.c b/drivers/power/supply/mt6328_battery.c
+new file mode 100644
+index 000000000..cff0e5900
+--- /dev/null
++++ b/drivers/power/supply/mt6328_battery.c
+@@ -0,0 +1,526 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MT6328 PMIC battery monitor: voltage (BATSNS) and temperature (BATON) through the PMIC AUXADC,
++ * current and charge through the fuel gauge. Status comes from the charger.
++ *
++ * FG_CURRENT_OUT is a short snapshot: reading it wakes the CPU, so at idle it reads up to half
++ * again the real drain. current_now therefore reports the counter's average over the last period.
++ *
++ * The percentage counts charge with the gauge's coulomb counter (FG_CAR). The voltage gives the
++ * starting point at boot and pulls the count back when the two disagree badly while discharging;
++ * the charger reporting full sets it to 100 %.
++ *
++ * Userspace can carry the count across reboots by writing charge_now back after boot. The value is
++ * taken only when it is near the voltage estimate, so a stale one (say, after charging while off)
++ * leaves the voltage start in place.
++ *
++ * Register layout and conversions follow the vendor MT6328 headers; board values (sense resistor,
++ * NTC table and pull-up) come from the stock device tree "bat_meter" node.
++ */
++
++#include <linux/delay.h>
++#include <linux/devm-helpers.h>
++#include <linux/mfd/mt6397/core.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++
++#define MT6328_TOP_CKPDN_CON2_CLR	0x024c
++#define MT6328_FGADC_CK_PDN		(BIT(2) | BIT(3))	/* analog and digital gauge clocks */
++
++#define MT6328_FGADC_CON0		0x0ca4
++#define MT6328_FG_ON			BIT(0)
++#define MT6328_FG_CTRL_MASK		GENMASK(7, 0)
++#define MT6328_FG_CTRL_ON		0x29	/* FG_ON, FG_CAL = 2, FG_AUTOCALRATE = 2 */
++#define MT6328_FG_CMD_MASK		GENMASK(15, 8)
++#define MT6328_FG_SW_READ_PRE		BIT(9)
++#define MT6328_FG_LATCHDATA_ST		BIT(10)
++#define MT6328_FG_SW_CLEAR		BIT(11)
++#define MT6328_FGADC_CON1		0x0ca6	/* FG_CAR[31:16] */
++#define MT6328_FGADC_CON2		0x0ca8	/* FG_CAR[15:0] */
++#define MT6328_FGADC_CON7		0x0cb2	/* FG_CURRENT_OUT, two's complement */
++
++/* One gauge count is 1.58122 * 0.1 mA with the 20 mOhm reference resistor */
++#define MT6328_FG_UNIT			158122
++#define MT6328_FG_R_REF_MOHM		20
++#define MT6328_FG_R_MOHM		10	/* r_fg_value */
++#define MT6328_FG_CAR_TUNE		99	/* car_tune_value */
++
++/* FG_CAR counts per mAh, measured against FG_CURRENT_OUT under steady current */
++#define MT6328_CAR_COUNTS_PER_MAH	199800
++
++#define MT6328_CC_PERIOD		(20 * HZ)
++#define MT6328_CC_DRIFT_PCT		15	/* re-anchor on the voltage beyond this */
++#define MT6328_CC_DRIFT_UPDATES		3	/* ... for this many updates in a row */
++
++#define MT6328_AUXADC_ADC3		0x0e06	/* CH3 (BATON) result */
++#define MT6328_AUXADC_ADC23		0x0e2e	/* CH0 (BATSNS) result for AP requests */
++#define MT6328_AUXADC_RQST0_SET		0x0e8a
++#define MT6328_AUXADC_RDY		BIT(15)
++#define MT6328_AUXADC_OUT		GENMASK(14, 0)
++#define MT6328_AUXADC_OUT_12BIT		GENMASK(11, 0)
++#define MT6328_AUXADC_BATSNS		BIT(0)
++#define MT6328_AUXADC_BATON		BIT(3)
++
++#define MT6328_BATSNS_RATIO		3
++#define MT6328_AUXADC_FULL_UV		1800000
++#define MT6328_AUXADC_BITS		15
++
++/* Measured: 110 mV between -290 mA and +188 mA, in line with the stock r_profile plus the board */
++#define MT6328_BATTERY_R_MOHM		230
++
++#define MT6328_NTC_PULLUP_OHM		16900	/* rbat_pull_up_r */
++#define MT6328_NTC_PULLUP_UV		1800000	/* rbat_pull_up_volt */
++
++/* batt_temperature_table: degrees C, NTC ohms */
++static const struct {
++	int temp;
++	int ohm;
++} mt6328_ntc_table[] = {
++	{ -20, 0x1104d }, { -15, 0xd569 }, { -10, 0xa893 }, { -5, 0x8627 }, { 0, 0x6b83 },
++	{ 5, 0x56be }, { 10, 0x466f }, { 15, 0x398a }, { 20, 0x2f47 }, { 25, 0x2710 },
++	{ 30, 0x2072 }, { 35, 0x1b17 }, { 40, 0x16ba }, { 45, 0x1328 }, { 50, 0x1038 },
++	{ 55, 0xdcb }, { 60, 0xbc8 },
++};
++
++struct mt6328_battery {
++	struct regmap *regmap;
++	struct power_supply *psy;
++	struct power_supply_battery_info *info;
++	struct mutex lock;	/* one AUXADC request or gauge latch at a time */
++
++	struct mutex cc_lock;	/* coulomb count state */
++	struct delayed_work cc_work;
++	u32 car;		/* FG_CAR at the last update */
++	s64 charge_uah;		/* estimated charge left */
++	int full_uah;
++	int drift;		/* updates in a row far from the voltage estimate */
++	u32 avg_car;		/* FG_CAR and boot time at the last period */
++	ktime_t avg_time;
++	int avg_ua;		/* average current over the last period */
++	bool avg_valid;
++};
++
++static int mt6328_battery_read_adc(struct mt6328_battery *bat, unsigned int rqst, unsigned int reg,
++				   unsigned int *val)
++{
++	int ret;
++
++	mutex_lock(&bat->lock);
++	ret = regmap_write(bat->regmap, MT6328_AUXADC_RQST0_SET, rqst);
++	if (!ret)
++		ret = regmap_read_poll_timeout(bat->regmap, reg, *val,
++					       *val & MT6328_AUXADC_RDY, 100, 10000);
++	mutex_unlock(&bat->lock);
++	return ret;
++}
++
++static int mt6328_battery_read_uv(struct mt6328_battery *bat, int *uv)
++{
++	unsigned int val;
++	int ret;
++
++	ret = mt6328_battery_read_adc(bat, MT6328_AUXADC_BATSNS, MT6328_AUXADC_ADC23, &val);
++	if (ret)
++		return ret;
++
++	*uv = div_u64((u64)(val & MT6328_AUXADC_OUT) * MT6328_BATSNS_RATIO * MT6328_AUXADC_FULL_UV,
++		      1 << MT6328_AUXADC_BITS);
++	return 0;
++}
++
++/* Temperature in 0.1 degrees C, from the NTC divider on BATON */
++static int mt6328_battery_read_temp(struct mt6328_battery *bat, int *temp)
++{
++	unsigned int val;
++	int i, uv, ohm, ret;
++
++	ret = mt6328_battery_read_adc(bat, MT6328_AUXADC_BATON, MT6328_AUXADC_ADC3, &val);
++	if (ret)
++		return ret;
++
++	uv = div_u64((u64)(val & MT6328_AUXADC_OUT_12BIT) * MT6328_AUXADC_FULL_UV, 1 << 12);
++	if (uv >= MT6328_NTC_PULLUP_UV)
++		return -ENODATA;
++	ohm = div_u64((u64)uv * MT6328_NTC_PULLUP_OHM, MT6328_NTC_PULLUP_UV - uv);
++
++	if (ohm >= mt6328_ntc_table[0].ohm) {
++		*temp = mt6328_ntc_table[0].temp * 10;
++		return 0;
++	}
++	for (i = 1; i < ARRAY_SIZE(mt6328_ntc_table); i++) {
++		int t0 = mt6328_ntc_table[i - 1].temp, r0 = mt6328_ntc_table[i - 1].ohm;
++		int t1 = mt6328_ntc_table[i].temp, r1 = mt6328_ntc_table[i].ohm;
++
++		if (ohm >= r1) {
++			*temp = t0 * 10 + (t1 - t0) * 10 * (r0 - ohm) / (r0 - r1);
++			return 0;
++		}
++	}
++	*temp = mt6328_ntc_table[ARRAY_SIZE(mt6328_ntc_table) - 1].temp * 10;
++	return 0;
++}
++
++/* LK leaves the gauge off */
++static int mt6328_battery_gauge_on(struct mt6328_battery *bat)
++{
++	int ret;
++
++	ret = regmap_write(bat->regmap, MT6328_TOP_CKPDN_CON2_CLR, MT6328_FGADC_CK_PDN);
++	if (ret)
++		return ret;
++	return regmap_update_bits(bat->regmap, MT6328_FGADC_CON0, MT6328_FG_CTRL_MASK,
++				  MT6328_FG_CTRL_ON);
++}
++
++/* Latch the gauge and read its current and charge counter; positive means charging */
++static int mt6328_battery_latch(struct mt6328_battery *bat, int *ua, u32 *car)
++{
++	unsigned int val, raw, hi = 0, lo = 0;
++	int ret;
++
++	mutex_lock(&bat->lock);
++	ret = regmap_update_bits(bat->regmap, MT6328_FGADC_CON0, MT6328_FG_CMD_MASK,
++				 MT6328_FG_SW_READ_PRE);
++	if (ret)
++		goto out;
++	ret = regmap_read_poll_timeout(bat->regmap, MT6328_FGADC_CON0, val,
++				       val & MT6328_FG_LATCHDATA_ST, 100, 10000);
++	if (!ret)
++		ret = regmap_read(bat->regmap, MT6328_FGADC_CON7, &raw);
++	if (!ret)
++		ret = regmap_read(bat->regmap, MT6328_FGADC_CON1, &hi);
++	if (!ret)
++		ret = regmap_read(bat->regmap, MT6328_FGADC_CON2, &lo);
++	if (regmap_update_bits(bat->regmap, MT6328_FGADC_CON0, MT6328_FG_CMD_MASK,
++			       MT6328_FG_SW_CLEAR) ||
++	    regmap_read_poll_timeout(bat->regmap, MT6328_FGADC_CON0, val,
++				     !(val & MT6328_FG_LATCHDATA_ST), 100, 10000))
++		dev_warn_ratelimited(bat->psy->dev.parent, "gauge latch did not clear\n");
++	regmap_update_bits(bat->regmap, MT6328_FGADC_CON0, MT6328_FG_CMD_MASK, 0);
++out:
++	mutex_unlock(&bat->lock);
++	if (ret)
++		return ret;
++
++	/* counts * unit / 1000 = uA with the reference resistor */
++	*ua = div_s64((s64)(s16)raw * MT6328_FG_UNIT * MT6328_FG_R_REF_MOHM * MT6328_FG_CAR_TUNE,
++		      1000LL * MT6328_FG_R_MOHM * 100);
++	if (car)
++		*car = hi << 16 | lo;
++	return 0;
++}
++
++static int mt6328_battery_read_current(struct mt6328_battery *bat, int *ua)
++{
++	return mt6328_battery_latch(bat, ua, NULL);
++}
++
++/* Percentage from the voltage: estimate the open-circuit voltage and look it up */
++static int mt6328_battery_ocv_capacity(struct mt6328_battery *bat, int ua, int *capacity)
++{
++	int uv, temp, ret;
++
++	ret = mt6328_battery_read_uv(bat, &uv);
++	if (ret)
++		return ret;
++	if (mt6328_battery_read_temp(bat, &temp))
++		temp = 250;
++
++	uv -= ua / 1000 * MT6328_BATTERY_R_MOHM;
++	*capacity = clamp(power_supply_batinfo_ocv2cap(bat->info, uv, temp / 10), 0, 100);
++	return 0;
++}
++
++static int mt6328_battery_charger_status(struct mt6328_battery *bat)
++{
++	union power_supply_propval val;
++
++	if (power_supply_get_property_from_supplier(bat->psy, POWER_SUPPLY_PROP_STATUS, &val))
++		return POWER_SUPPLY_STATUS_UNKNOWN;
++	return val.intval;
++}
++
++static int mt6328_battery_cc_percent(struct mt6328_battery *bat)
++{
++	return div_s64(bat->charge_uah * 100 + bat->full_uah / 2, bat->full_uah);
++}
++
++/* Add the charge counted since the last update and apply the anchors; takes cc_lock */
++static void mt6328_battery_cc_update(struct mt6328_battery *bat)
++{
++	int ua, ocv, cc;
++	u32 car;
++
++	if (mt6328_battery_latch(bat, &ua, &car))
++		return;
++
++	bat->charge_uah += div_s64((s64)(s32)(car - bat->car) * 1000, MT6328_CAR_COUNTS_PER_MAH);
++	bat->car = car;
++
++	if (mt6328_battery_charger_status(bat) == POWER_SUPPLY_STATUS_FULL)
++		bat->charge_uah = bat->full_uah;
++	bat->charge_uah = clamp_t(s64, bat->charge_uah, 0, bat->full_uah);
++
++	/* Charging distorts the voltage estimate, so only trust it while discharging */
++	if (ua >= 0 || mt6328_battery_ocv_capacity(bat, ua, &ocv)) {
++		bat->drift = 0;
++		return;
++	}
++	cc = mt6328_battery_cc_percent(bat);
++	if (abs(ocv - cc) <= MT6328_CC_DRIFT_PCT) {
++		bat->drift = 0;
++		return;
++	}
++	if (++bat->drift < MT6328_CC_DRIFT_UPDATES)
++		return;
++	dev_info(bat->psy->dev.parent, "count %d %% vs voltage %d %%, following the voltage\n",
++		 cc, ocv);
++	bat->charge_uah = div_s64((s64)bat->full_uah * ocv, 100);
++	bat->drift = 0;
++}
++
++static void mt6328_battery_cc_work(struct work_struct *work)
++{
++	struct mt6328_battery *bat = container_of(work, struct mt6328_battery, cc_work.work);
++
++	ktime_t now;
++	s64 ms;
++
++	mutex_lock(&bat->cc_lock);
++	mt6328_battery_cc_update(bat);
++	now = ktime_get_boottime();
++	ms = ktime_ms_delta(now, bat->avg_time);
++	if (ms >= 1000) {
++		/* counts * 1000 / COUNTS_PER_MAH = uAh; * 3600 * 1000 / ms = uA */
++		bat->avg_ua = div64_s64((s64)(s32)(bat->car - bat->avg_car) * 3600 * 1000 * 1000,
++				      (s64)MT6328_CAR_COUNTS_PER_MAH * ms);
++		bat->avg_valid = true;
++		bat->avg_car = bat->car;
++		bat->avg_time = now;
++	}
++	mutex_unlock(&bat->cc_lock);
++	schedule_delayed_work(&bat->cc_work, MT6328_CC_PERIOD);
++}
++
++/* Starting point: median of a few voltage estimates, since boot load makes them noisy */
++static int mt6328_battery_cc_start(struct mt6328_battery *bat)
++{
++	int i, j, ua, cap[5];
++	u32 car;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(cap); i++) {
++		ret = mt6328_battery_latch(bat, &ua, &car);
++		if (!ret)
++			ret = mt6328_battery_ocv_capacity(bat, ua, &cap[i]);
++		if (ret)
++			return ret;
++		for (j = i; j > 0 && cap[j - 1] > cap[j]; j--)
++			swap(cap[j - 1], cap[j]);
++		msleep(20);
++	}
++	bat->car = car;
++	bat->avg_car = car;
++	bat->avg_time = ktime_get_boottime();
++	bat->full_uah = bat->info->charge_full_design_uah;
++	bat->charge_uah = div_s64((s64)bat->full_uah * cap[ARRAY_SIZE(cap) / 2], 100);
++	return 0;
++}
++
++static int mt6328_battery_read_charge(struct mt6328_battery *bat, enum power_supply_property psp,
++				      int *val)
++{
++	if (!bat->full_uah)
++		return -ENODATA;
++
++	mutex_lock(&bat->cc_lock);
++	mt6328_battery_cc_update(bat);
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CAPACITY:
++		*val = mt6328_battery_cc_percent(bat);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		*val = bat->charge_uah;
++		break;
++	default:
++		*val = bat->full_uah;
++		break;
++	}
++	mutex_unlock(&bat->cc_lock);
++	return 0;
++}
++
++static int mt6328_battery_get_property(struct power_supply *psy, enum power_supply_property psp,
++				       union power_supply_propval *val)
++{
++	struct mt6328_battery *bat = power_supply_get_drvdata(psy);
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		/* the charger knows whether it is charging */
++		ret = power_supply_get_property_from_supplier(psy, psp, val);
++		if (ret)
++			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
++		return 0;
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		return mt6328_battery_read_uv(bat, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		mutex_lock(&bat->cc_lock);
++		ret = bat->avg_valid ? 0 : -EAGAIN;
++		val->intval = bat->avg_ua;
++		mutex_unlock(&bat->cc_lock);
++		if (ret)	/* first period not over yet, or no counting */
++			return mt6328_battery_read_current(bat, &val->intval);
++		return 0;
++	case POWER_SUPPLY_PROP_TEMP:
++		return mt6328_battery_read_temp(bat, &val->intval);
++	case POWER_SUPPLY_PROP_CAPACITY:
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		return mt6328_battery_read_charge(bat, psp, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		if (!bat->info)
++			return -ENODATA;
++		val->intval = bat->info->charge_full_design_uah;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++/* Restore a saved charge, if it fits the voltage estimate */
++static int mt6328_battery_restore_charge(struct mt6328_battery *bat, int uah)
++{
++	int ua, ocv, pct, ret;
++
++	if (!bat->full_uah)
++		return -ENODATA;
++	if (uah < 0 || uah > bat->full_uah)
++		return -EINVAL;
++
++	ret = mt6328_battery_read_current(bat, &ua);
++	if (!ret)
++		ret = mt6328_battery_ocv_capacity(bat, ua, &ocv);
++	if (ret)
++		return ret;
++
++	pct = div_s64((s64)uah * 100 + bat->full_uah / 2, bat->full_uah);
++	if (abs(pct - ocv) > MT6328_CC_DRIFT_PCT) {
++		dev_info(bat->psy->dev.parent, "saved %d %% vs voltage %d %%, keeping the voltage\n",
++			 pct, ocv);
++		return -ERANGE;
++	}
++
++	mutex_lock(&bat->cc_lock);
++	mt6328_battery_cc_update(bat);
++	bat->charge_uah = uah;
++	bat->drift = 0;
++	mutex_unlock(&bat->cc_lock);
++	dev_info(bat->psy->dev.parent, "restored %d %% (voltage %d %%)\n", pct, ocv);
++	return 0;
++}
++
++static int mt6328_battery_set_property(struct power_supply *psy, enum power_supply_property psp,
++				       const union power_supply_propval *val)
++{
++	if (psp != POWER_SUPPLY_PROP_CHARGE_NOW)
++		return -EINVAL;
++	return mt6328_battery_restore_charge(power_supply_get_drvdata(psy), val->intval);
++}
++
++static int mt6328_battery_property_is_writeable(struct power_supply *psy,
++						enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CHARGE_NOW;
++}
++
++static const enum power_supply_property mt6328_battery_properties[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++};
++
++static const struct power_supply_desc mt6328_battery_desc = {
++	.name = "battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = mt6328_battery_properties,
++	.num_properties = ARRAY_SIZE(mt6328_battery_properties),
++	.get_property = mt6328_battery_get_property,
++	.set_property = mt6328_battery_set_property,
++	.property_is_writeable = mt6328_battery_property_is_writeable,
++};
++
++static int mt6328_battery_probe(struct platform_device *pdev)
++{
++	struct mt6397_chip *chip = dev_get_drvdata(pdev->dev.parent);
++	struct power_supply_config cfg = {};
++	struct mt6328_battery *bat;
++	int uv, ret;
++
++	bat = devm_kzalloc(&pdev->dev, sizeof(*bat), GFP_KERNEL);
++	if (!bat)
++		return -ENOMEM;
++	bat->regmap = chip->regmap;
++	mutex_init(&bat->lock);
++	mutex_init(&bat->cc_lock);
++
++	ret = mt6328_battery_read_uv(bat, &uv);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret, "AUXADC BATSNS read failed\n");
++
++	ret = mt6328_battery_gauge_on(bat);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret, "cannot start the gauge\n");
++
++	cfg.drv_data = bat;
++	cfg.of_node = pdev->dev.of_node;
++	bat->psy = devm_power_supply_register(&pdev->dev, &mt6328_battery_desc, &cfg);
++	if (IS_ERR(bat->psy))
++		return dev_err_probe(&pdev->dev, PTR_ERR(bat->psy), "cannot register battery\n");
++
++	if (power_supply_get_battery_info(bat->psy, &bat->info) ||
++	    bat->info->charge_full_design_uah <= 0) {
++		dev_warn(&pdev->dev, "no battery profile, no percentage\n");
++		bat->info = NULL;
++	} else if (mt6328_battery_cc_start(bat)) {
++		dev_warn(&pdev->dev, "gauge read failed, no percentage\n");
++		bat->full_uah = 0;
++	} else {
++		ret = devm_delayed_work_autocancel(&pdev->dev, &bat->cc_work, mt6328_battery_cc_work);
++		if (ret)
++			return ret;
++		schedule_delayed_work(&bat->cc_work, MT6328_CC_PERIOD);
++	}
++
++	dev_info(&pdev->dev, "battery %d mV, %d %%\n", uv / 1000,
++		 bat->full_uah ? mt6328_battery_cc_percent(bat) : -1);
++	return 0;
++}
++
++static struct platform_driver mt6328_battery_driver = {
++	.driver = {
++		.name = "mt6328-battery",
++	},
++	.probe = mt6328_battery_probe,
++};
++module_platform_driver(mt6328_battery_driver);
++
++MODULE_DESCRIPTION("MT6328 PMIC battery monitor");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:mt6328-battery");
+diff --git a/drivers/power/supply/sm5414_charger.c b/drivers/power/supply/sm5414_charger.c
+new file mode 100644
+index 000000000..ad574ec5a
+--- /dev/null
++++ b/drivers/power/supply/sm5414_charger.c
+@@ -0,0 +1,364 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Silicon Mitus SM5414 switching charger.
++ *
++ * Register map from the Lenovo msm8916 vendor driver (sm5414-charger.c). The charger keeps
++ * whatever the bootloader programmed; this driver reports its state and lets userspace change
++ * the input/charge current and the regulation voltage through the power_supply properties.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/devm-helpers.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define SM5414_INT1		0x00
++#define SM5414_INT3		0x02
++#define SM5414_INTMASK1		0x03
++#define SM5414_INTMASK2		0x04
++#define SM5414_INTMASK3		0x05
++#define SM5414_STATUS		0x06
++#define SM5414_CTRL		0x07
++#define SM5414_VBUSCTRL		0x08
++#define SM5414_CHGCTRL1		0x09
++#define SM5414_CHGCTRL2		0x0a
++#define SM5414_CHGCTRL3		0x0b
++#define SM5414_CHGCTRL4		0x0c
++#define SM5414_CHGCTRL5		0x0d
++
++#define SM5414_STATUS_VBUSOVP	BIT(7)
++#define SM5414_STATUS_VBUSUVLO	BIT(6)
++#define SM5414_STATUS_TOPOFF	BIT(5)
++#define SM5414_STATUS_THEMSHDN	BIT(2)
++#define SM5414_STATUS_BATDET	BIT(1)
++#define SM5414_STATUS_SUSPEND	BIT(0)
++
++#define SM5414_CTRL_SUSPEN	BIT(2)
++#define SM5414_CTRL_CHGEN	BIT(1)
++
++#define SM5414_VBUSLIMIT	GENMASK(5, 0)	/* 100 mA + 50 mA * n, n <= 39 */
++#define SM5414_FASTCHG		GENMASK(5, 0)	/* 100 mA + 50 mA * n, n <= 48 */
++#define SM5414_BATREG		GENMASK(7, 4)	/* 4100 mV + 25 mV * n */
++#define SM5414_TOPOFF		GENMASK(6, 3)	/* 100 mA + 50 mA * n, n <= 11 */
++
++#define SM5414_CUR_MIN_UA	100000
++#define SM5414_CUR_STEP_UA	50000
++#define SM5414_VBUSLIMIT_MAX	39
++#define SM5414_FASTCHG_MAX	48
++#define SM5414_BATREG_MIN_UV	4100000
++#define SM5414_BATREG_STEP_UV	25000
++#define SM5414_TOPOFF_MAX	11
++
++/* The TB-7304X cell is a 4.35 V one; never regulate above that. */
++#define SM5414_BATREG_MAX_UV	4350000
++
++#define SM5414_POLL_MS		10000
++
++/*
++ * VBUS in/UVLO/OVP and no battery. 1 = masked. The vendor driver also has top-off, done and
++ * recharge (0xb8), but they flip hundreds of times a second (top-off and recharge near full, done
++ * even at 12%) and flood the desktop with changes. Full is still read from STATUS by the poll.
++ */
++#define SM5414_INTMASK1_VAL	0x1f
++#define SM5414_INTMASK2_VAL	0xbf
++#define SM5414_INTMASK3_VAL	0xff
++
++struct sm5414 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *psy;
++	struct delayed_work poll;
++	unsigned int last_status;
++};
++
++static int sm5414_get_current(struct sm5414 *sm, unsigned int reg, unsigned int mask,
++			      union power_supply_propval *val)
++{
++	unsigned int v;
++	int ret;
++
++	ret = regmap_read(sm->regmap, reg, &v);
++	if (ret)
++		return ret;
++	val->intval = SM5414_CUR_MIN_UA + ((v & mask) >> __ffs(mask)) * SM5414_CUR_STEP_UA;
++	return 0;
++}
++
++static int sm5414_set_current(struct sm5414 *sm, unsigned int reg, unsigned int mask,
++			      unsigned int max_code, int ua)
++{
++	unsigned int code;
++
++	if (ua < SM5414_CUR_MIN_UA)
++		return -EINVAL;
++	code = min_t(unsigned int, (ua - SM5414_CUR_MIN_UA) / SM5414_CUR_STEP_UA, max_code);
++	return regmap_update_bits(sm->regmap, reg, mask, code << __ffs(mask));
++}
++
++static int sm5414_get_status(struct sm5414 *sm, int *status)
++{
++	unsigned int st, ctrl;
++	int ret;
++
++	ret = regmap_read(sm->regmap, SM5414_STATUS, &st);
++	if (!ret)
++		ret = regmap_read(sm->regmap, SM5414_CTRL, &ctrl);
++	if (ret)
++		return ret;
++
++	if (st & (SM5414_STATUS_VBUSUVLO | SM5414_STATUS_VBUSOVP))
++		*status = POWER_SUPPLY_STATUS_DISCHARGING;
++	else if (!(ctrl & SM5414_CTRL_CHGEN) || (st & (SM5414_STATUS_SUSPEND | SM5414_STATUS_THEMSHDN)))
++		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++	else if (st & SM5414_STATUS_TOPOFF)
++		*status = POWER_SUPPLY_STATUS_FULL;
++	else
++		*status = POWER_SUPPLY_STATUS_CHARGING;
++	return 0;
++}
++
++static int sm5414_get_property(struct power_supply *psy, enum power_supply_property psp,
++			       union power_supply_propval *val)
++{
++	struct sm5414 *sm = power_supply_get_drvdata(psy);
++	unsigned int v;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		return sm5414_get_status(sm, &val->intval);
++	case POWER_SUPPLY_PROP_ONLINE:
++		ret = regmap_read(sm->regmap, SM5414_STATUS, &v);
++		val->intval = !(v & (SM5414_STATUS_VBUSUVLO | SM5414_STATUS_VBUSOVP));
++		return ret;
++	case POWER_SUPPLY_PROP_PRESENT:
++		ret = regmap_read(sm->regmap, SM5414_STATUS, &v);
++		val->intval = !!(v & SM5414_STATUS_BATDET);
++		return ret;
++	case POWER_SUPPLY_PROP_HEALTH:
++		ret = regmap_read(sm->regmap, SM5414_STATUS, &v);
++		if (v & SM5414_STATUS_VBUSOVP)
++			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++		else if (v & SM5414_STATUS_THEMSHDN)
++			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
++		else
++			val->intval = POWER_SUPPLY_HEALTH_GOOD;
++		return ret;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		return sm5414_get_current(sm, SM5414_VBUSCTRL, SM5414_VBUSLIMIT, val);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		return sm5414_get_current(sm, SM5414_CHGCTRL2, SM5414_FASTCHG, val);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		val->intval = SM5414_CUR_MIN_UA + SM5414_FASTCHG_MAX * SM5414_CUR_STEP_UA;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
++		return sm5414_get_current(sm, SM5414_CHGCTRL4, SM5414_TOPOFF, val);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = regmap_read(sm->regmap, SM5414_CHGCTRL3, &v);
++		val->intval = SM5414_BATREG_MIN_UV +
++			      FIELD_GET(SM5414_BATREG, v) * SM5414_BATREG_STEP_UV;
++		return ret;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++		val->intval = SM5414_BATREG_MAX_UV;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int sm5414_set_property(struct power_supply *psy, enum power_supply_property psp,
++			       const union power_supply_propval *val)
++{
++	struct sm5414 *sm = power_supply_get_drvdata(psy);
++	unsigned int code;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		return sm5414_set_current(sm, SM5414_VBUSCTRL, SM5414_VBUSLIMIT,
++					  SM5414_VBUSLIMIT_MAX, val->intval);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		return sm5414_set_current(sm, SM5414_CHGCTRL2, SM5414_FASTCHG,
++					  SM5414_FASTCHG_MAX, val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
++		return sm5414_set_current(sm, SM5414_CHGCTRL4, SM5414_TOPOFF,
++					  SM5414_TOPOFF_MAX, val->intval);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		if (val->intval < SM5414_BATREG_MIN_UV || val->intval > SM5414_BATREG_MAX_UV)
++			return -EINVAL;
++		code = (val->intval - SM5414_BATREG_MIN_UV) / SM5414_BATREG_STEP_UV;
++		return regmap_update_bits(sm->regmap, SM5414_CHGCTRL3, SM5414_BATREG,
++					  FIELD_PREP(SM5414_BATREG, code));
++	default:
++		return -EINVAL;
++	}
++}
++
++static int sm5414_property_is_writeable(struct power_supply *psy, enum power_supply_property psp)
++{
++	switch (psp) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++static const enum power_supply_property sm5414_properties[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
++};
++
++static char *sm5414_supplied_to[] = { "battery" };
++
++static const struct power_supply_desc sm5414_desc = {
++	.name = "sm5414-charger",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = sm5414_properties,
++	.num_properties = ARRAY_SIZE(sm5414_properties),
++	.get_property = sm5414_get_property,
++	.set_property = sm5414_set_property,
++	.property_is_writeable = sm5414_property_is_writeable,
++};
++
++/* Without an interrupt line: poll for plug/unplug and charge state changes. */
++static void sm5414_poll(struct work_struct *work)
++{
++	struct sm5414 *sm = container_of(work, struct sm5414, poll.work);
++	unsigned int st;
++
++	if (!regmap_read(sm->regmap, SM5414_STATUS, &st) && st != sm->last_status) {
++		sm->last_status = st;
++		power_supply_changed(sm->psy);
++	}
++	schedule_delayed_work(&sm->poll, msecs_to_jiffies(SM5414_POLL_MS));
++}
++
++/* Reading INT1-3 clears them and releases nINT. */
++static irqreturn_t sm5414_irq(int irq, void *data)
++{
++	struct sm5414 *sm = data;
++	u8 ints[3];
++	int ret;
++
++	ret = regmap_bulk_read(sm->regmap, SM5414_INT1, ints, ARRAY_SIZE(ints));
++	if (ret)
++		return IRQ_NONE;
++
++	dev_dbg(sm->dev, "int %*ph\n", (int)ARRAY_SIZE(ints), ints);
++	power_supply_changed(sm->psy);
++	return IRQ_HANDLED;
++}
++
++static bool sm5414_volatile_reg(struct device *dev, unsigned int reg)
++{
++	return reg <= SM5414_CTRL;
++}
++
++static const struct regmap_config sm5414_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = SM5414_CHGCTRL5,
++	.volatile_reg = sm5414_volatile_reg,
++	.cache_type = REGCACHE_NONE,
++};
++
++static int sm5414_probe(struct i2c_client *client)
++{
++	struct power_supply_config psy_cfg = {};
++	struct sm5414 *sm;
++	unsigned int st;
++	int ret;
++
++	sm = devm_kzalloc(&client->dev, sizeof(*sm), GFP_KERNEL);
++	if (!sm)
++		return -ENOMEM;
++	sm->dev = &client->dev;
++
++	sm->regmap = devm_regmap_init_i2c(client, &sm5414_regmap_config);
++	if (IS_ERR(sm->regmap))
++		return PTR_ERR(sm->regmap);
++
++	ret = regmap_read(sm->regmap, SM5414_STATUS, &st);
++	if (ret)
++		return dev_err_probe(sm->dev, ret, "no response\n");
++	sm->last_status = st;
++
++	psy_cfg.drv_data = sm;
++	psy_cfg.of_node = client->dev.of_node;
++	psy_cfg.supplied_to = sm5414_supplied_to;
++	psy_cfg.num_supplicants = ARRAY_SIZE(sm5414_supplied_to);
++	sm->psy = devm_power_supply_register(sm->dev, &sm5414_desc, &psy_cfg);
++	if (IS_ERR(sm->psy))
++		return dev_err_probe(sm->dev, PTR_ERR(sm->psy), "cannot register power supply\n");
++
++	ret = devm_delayed_work_autocancel(sm->dev, &sm->poll, sm5414_poll);
++	if (ret)
++		return ret;
++
++	if (client->irq > 0) {
++		u8 ints[3];
++
++		ret = devm_request_threaded_irq(sm->dev, client->irq, NULL, sm5414_irq,
++						IRQF_ONESHOT, "sm5414", sm);
++		if (ret)
++			return dev_err_probe(sm->dev, ret, "cannot request interrupt\n");
++		/* nINT may already be low from before boot; no new edge comes until it is cleared */
++		ret = regmap_bulk_read(sm->regmap, SM5414_INT1, ints, ARRAY_SIZE(ints));
++		if (ret)
++			return ret;
++		/* The bootloader leaves almost everything masked */
++		ret = regmap_write(sm->regmap, SM5414_INTMASK1, SM5414_INTMASK1_VAL);
++		if (!ret)
++			ret = regmap_write(sm->regmap, SM5414_INTMASK2, SM5414_INTMASK2_VAL);
++		if (!ret)
++			ret = regmap_write(sm->regmap, SM5414_INTMASK3, SM5414_INTMASK3_VAL);
++		if (ret)
++			return ret;
++	} else {
++		schedule_delayed_work(&sm->poll, msecs_to_jiffies(SM5414_POLL_MS));
++	}
++
++	dev_info(sm->dev, "status 0x%02x, %s\n", st, client->irq > 0 ? "interrupt" : "polling");
++	return 0;
++}
++
++static const struct i2c_device_id sm5414_id[] = {
++	{ "sm5414" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, sm5414_id);
++
++static const struct of_device_id sm5414_of_match[] = {
++	{ .compatible = "siliconmitus,sm5414" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sm5414_of_match);
++
++static struct i2c_driver sm5414_driver = {
++	.driver = {
++		.name = "sm5414-charger",
++		.of_match_table = sm5414_of_match,
++	},
++	.probe_new = sm5414_probe,
++	.id_table = sm5414_id,
++};
++module_i2c_driver(sm5414_driver);
++
++MODULE_DESCRIPTION("Silicon Mitus SM5414 charger driver");
++MODULE_LICENSE("GPL");

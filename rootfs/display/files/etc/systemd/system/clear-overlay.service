@@ -1,0 +1,13 @@
+[Unit]
+Description=Clear the bootloader's orange-state warning overlay
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=sysinit.target getty.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/clear-overlay
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

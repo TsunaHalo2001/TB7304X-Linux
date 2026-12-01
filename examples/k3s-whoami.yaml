@@ -1,0 +1,53 @@
+# Test deployment for a k3s cluster with the tablet as a worker node.
+# A tiny web server that answers with the name of the pod that served the request, spread
+# evenly over the nodes, with limits and health checks sized for the tablet's memory.
+#
+#   kubectl apply -f k3s-whoami.yaml
+#   kubectl run probe --rm -i --restart=Never --image=curlimages/curl:8.11.1 --command -- \
+#       sh -c 'for i in $(seq 20); do curl -s http://whoami/ | grep ^Hostname; done'
+#   kubectl drain <tablet-node> --ignore-daemonsets   # pods move to the other nodes
+#   kubectl uncordon <tablet-node>
+#   kubectl delete -f k3s-whoami.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whoami
+spec:
+  replicas: 6
+  selector:
+    matchLabels: {app: whoami}
+  template:
+    metadata:
+      labels: {app: whoami}
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          # Leave out cordoned or tainted nodes. Without this, pods evicted by a drain stay Pending,
+          # because the drained node still counts as a place they have to be spread to.
+          nodeTaintsPolicy: Honor
+          # Count only pods of the current version. Without this, pods still shutting down during a
+          # rolling update count too, and the new pods end up unevenly spread.
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels: {app: whoami}
+      containers:
+        - name: whoami
+          image: traefik/whoami:v1.10.3
+          ports: [{containerPort: 80}]
+          resources:
+            requests: {cpu: 50m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 32Mi}
+          readinessProbe:
+            httpGet: {path: /health, port: 80}
+          livenessProbe:
+            httpGet: {path: /health, port: 80}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami
+spec:
+  selector: {app: whoami}
+  ports: [{port: 80, targetPort: 80}]

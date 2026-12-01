@@ -1,0 +1,14 @@
+[Unit]
+Description=TB-7304X first boot setup (SSH host keys, firmware from the stock partitions)
+DefaultDependencies=no
+After=local-fs.target
+Before=ssh.service mt6625-wifi.service sysinit.target
+ConditionPathExists=!/var/lib/tb7304x/firstboot-done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tb7304x-firstboot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

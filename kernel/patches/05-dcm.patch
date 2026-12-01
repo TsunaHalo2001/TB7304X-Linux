@@ -1,0 +1,129 @@
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index 40d0cc600..ac4af0220 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -26,6 +26,16 @@ config MTK_DEVAPC
+ 	  The violation information is logged for further analysis or
+ 	  countermeasures.
+ 
++config MTK_DCM_MT6735
++	bool "MediaTek MT6735 DCM setup"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	default ARCH_MEDIATEK
++	help
++	  Program the MT6735 dynamic clock management (DCM) registers to the
++	  values the vendor kernel uses. The preloader leaves them half
++	  configured, which makes the CPU core occasionally fail to resume
++	  from idle and hard-freeze the system.
++
+ config MTK_INFRACFG
+ 	bool "MediaTek INFRACFG Support"
+ 	select REGMAP
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0e9e703c9..4da4bc055 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_MTK_CMDQ) += mtk-cmdq-helper.o
+ obj-$(CONFIG_MTK_DEVAPC) += mtk-devapc.o
++obj-$(CONFIG_MTK_DCM_MT6735) += mtk-dcm-mt6735.o
+ obj-$(CONFIG_MTK_INFRACFG) += mtk-infracfg.o
+ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
+ obj-$(CONFIG_MTK_SCPSYS) += mtk-scpsys.o
+diff --git a/drivers/soc/mediatek/mtk-dcm-mt6735.c b/drivers/soc/mediatek/mtk-dcm-mt6735.c
+new file mode 100644
+index 000000000..fd3325ed9
+--- /dev/null
++++ b/drivers/soc/mediatek/mtk-dcm-mt6735.c
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MT6735 dynamic clock management (DCM) setup.
++ *
++ * The preloader leaves the ARMCORE DCM enabled without its debounce and clock divider,
++ * and the MCUSYS DCM disabled. With that setup the CPU core sometimes never resumes from
++ * WFI/WFE and the board hard-freezes until the watchdog fires. Program the registers to
++ * the values the vendor kernel (mt_dcm.c) runs with: debounce and divider first, then the
++ * enables, as the vendor driver does.
++ */
++
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++
++struct mt6735_dcm_reg {
++	phys_addr_t addr;
++	u32 val;
++};
++
++static const struct mt6735_dcm_reg mt6735_dcm_regs[] __initconst = {
++	{ 0x10000014, 0x00000001 },	/* INFRA_TOPCKGEN_DCMDBC */
++	{ 0x10000008, 0x00000008 },	/* TOP_CKDIV1 */
++	{ 0x10000010, 0x00000001 },	/* INFRA_TOPCKGEN_DCMCTL: ARMCORE DCM */
++	{ 0x10200648, 0x00200081 },	/* MCUCFG_L2C_SRAM_CTRL */
++	{ 0x10200660, 0x00000157 },	/* MCUCFG_CCI_CLK_CTRL */
++	{ 0x10200668, 0x00000303 },	/* MCUCFG_BUS_FABRIC_DCM_CTRL */
++	{ 0x10210004, 0x00e00000 },	/* TOPCKG_DCM_CFG */
++	{ 0x10002054, 0x000000f0 },	/* PERI_GLOBALCON_DCMDBC */
++	{ 0x10002050, 0x000000f3 },	/* PERI_GLOBALCON_DCMCTL */
++	{ 0x1020655c, 0x00000001 },	/* EFUSE_REG_DCM_ON */
++};
++
++static int __init mt6735_dcm_init(void)
++{
++	void __iomem *reg;
++	int i;
++
++	if (!of_machine_is_compatible("mediatek,mt6735"))
++		return 0;
++
++	for (i = 0; i < ARRAY_SIZE(mt6735_dcm_regs); i++) {
++		reg = ioremap(mt6735_dcm_regs[i].addr, sizeof(u32));
++		if (!reg) {
++			pr_err("mt6735-dcm: cannot map %pa\n", &mt6735_dcm_regs[i].addr);
++			return -ENOMEM;
++		}
++		writel(mt6735_dcm_regs[i].val, reg);
++		iounmap(reg);
++	}
++	pr_info("mt6735-dcm: DCM programmed like the vendor kernel\n");
++	return 0;
++}
++arch_initcall(mt6735_dcm_init);
+diff --git a/drivers/soc/mediatek/mtk-scpsys.c b/drivers/soc/mediatek/mtk-scpsys.c
+index b771bfb93..96b238276 100644
+--- a/drivers/soc/mediatek/mtk-scpsys.c
++++ b/drivers/soc/mediatek/mtk-scpsys.c
+@@ -26,6 +26,7 @@
+ 
+ #define MTK_SCPD_ACTIVE_WAKEUP		BIT(0)
+ #define MTK_SCPD_FWAIT_SRAM		BIT(1)
++#define MTK_SCPD_ALWAYS_ON		BIT(2)
+ #define MTK_SCPD_CAPS(_scpd, _x)	((_scpd)->data->caps & (_x))
+ 
+ #define SPM_VDE_PWR_CON			0x0210
+@@ -514,6 +515,8 @@ static struct scp *init_scp(struct platform_device *pdev,
+ 		genpd->power_on = scpsys_power_on;
+ 		if (MTK_SCPD_CAPS(scpd, MTK_SCPD_ACTIVE_WAKEUP))
+ 			genpd->flags |= GENPD_FLAG_ACTIVE_WAKEUP;
++		if (MTK_SCPD_CAPS(scpd, MTK_SCPD_ALWAYS_ON))
++			genpd->flags |= GENPD_FLAG_ALWAYS_ON;
+ 	}
+ 
+ 	return scp;
+@@ -785,6 +788,12 @@ static const struct scp_domain_data scp_domain_data_mt6735[] = {
+ 		.sram_pdn_ack_bits = GENMASK(12, 12),
+ 		.clk_id = {CLK_NONE},
+ 		.bus_prot_mask = (BIT(1)),
++		/*
++		 * Several display blocks have no runtime PM, so at runtime this domain never powers
++		 * off. System suspend would force it off; that fails partway and the pipe is dead on
++		 * resume, and the driver relies on bootloader settings a power cycle would lose.
++		 */
++		.caps = MTK_SCPD_ALWAYS_ON,
+ 	},
+ 	[MT6735_POWER_DOMAIN_MFG] = {
+ 		.name = "mfg",

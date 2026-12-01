@@ -1,0 +1,22 @@
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mt6735.c b/drivers/pinctrl/mediatek/pinctrl-mt6735.c
+index 5a2d535a3..7353466d4 100644
+--- a/drivers/pinctrl/mediatek/pinctrl-mt6735.c
++++ b/drivers/pinctrl/mediatek/pinctrl-mt6735.c
+@@ -413,7 +413,7 @@ static const struct mtk_pin_field_calc mt6735_pin_pullsel_range[] = {
+ 	PIN_FIELD_BASE(184, 189, 6, GPIO_PULLSEL0, 0x10, 12, 1)
+ };
+ 
+-static const struct mtk_pin_reg_calc mt6735_reg_cals[] = {
++static const struct mtk_pin_reg_calc mt6735_reg_cals[PINCTRL_PIN_REG_MAX] = {
+ 	[PINCTRL_PIN_REG_DIR] = MTK_RANGE(mt6735_pin_dir_range),
+ 	[PINCTRL_PIN_REG_DI] = MTK_RANGE(mt6735_pin_di_range),
+ 	[PINCTRL_PIN_REG_DO] = MTK_RANGE(mt6735_pin_do_range),
+@@ -490,7 +490,7 @@ static const struct mtk_pin_field_calc mt6735m_pin_mode_range[] = {
+  * pins at the end, reuse the MT6735 tables and exclude the MSDC2 pin fields
+  * by subtracting their count from the array size when possible
+  */
+-static const struct mtk_pin_reg_calc mt6735m_reg_cals[] = {
++static const struct mtk_pin_reg_calc mt6735m_reg_cals[PINCTRL_PIN_REG_MAX] = {
+ 	[PINCTRL_PIN_REG_DIR] = MTK_RANGE(mt6735m_pin_dir_range),
+ 	[PINCTRL_PIN_REG_DI] = MTK_RANGE(mt6735m_pin_di_range),
+ 	[PINCTRL_PIN_REG_DO] = MTK_RANGE(mt6735m_pin_do_range),

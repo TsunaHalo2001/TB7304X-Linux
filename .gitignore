@@ -1,0 +1,11 @@
+/work/
+/out/
+/backup-*/
+/firmware/
+/hwparam.json
+/.state
+/logs/
+*.log
+__pycache__/
+*.pyc
+.venv/

@@ -1,0 +1,13 @@
+[Unit]
+Description=TB-7304X: restore the counted battery charge at boot, save it at shutdown
+After=local-fs.target
+RequiresMountsFor=/var/lib
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/battery-charge restore
+ExecStop=/usr/local/sbin/battery-charge save
+
+[Install]
+WantedBy=multi-user.target

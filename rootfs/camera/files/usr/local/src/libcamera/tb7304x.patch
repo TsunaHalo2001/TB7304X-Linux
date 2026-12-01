@@ -1,0 +1,247 @@
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 359040ec..b9864742 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -519,6 +519,30 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("gc08a3", CameraSensorHelperGc08a3)
+ 
++class CameraSensorHelperGc2375 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperGc2375()
++	{
++		/* 64 at 10 bits; driver gain code 64 = 1.0x. */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 64 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("gc2375", CameraSensorHelperGc2375)
++
++class CameraSensorHelperSp2509 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperSp2509()
++	{
++		/* 64 at 10 bits; driver gain code 16 = 1.0x. */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("sp2509", CameraSensorHelperSp2509)
++
+ class CameraSensorHelperHm1246 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 35e06649..3e06e992 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -263,6 +263,7 @@ static const SimplePipelineInfo supportedDevices[] = {
+ 	{ "intel-ipu7", {}, true },
+ 	{ "j721e-csi2rx", {}, true },
+ 	{ "mtk-seninf", { { "mtk-mdp", 3 } }, false },
++	{ "mt6735-cam", {}, true },
+ 	{ "mxc-isi", {}, false },
+ 	{ "qcom-camss", {}, true },
+ 	{ "sun6i-csi", {}, false },
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 91867baa..2d2d5220 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -50,6 +50,7 @@ private:
+ 	void shiftLinePointers(const uint8_t *linePointers[], const uint8_t *src);
+ 	void memcpyNextLine(const uint8_t *linePointers[]);
+ 	void process2(uint32_t frame, const uint8_t *src, uint8_t *dst);
++	void process2Binned(uint32_t frame, const uint8_t *src, uint8_t *dst);
+ 	void process4(uint32_t frame, const uint8_t *src, uint8_t *dst);
+ 
+ 	/* Max. supported Bayer pattern height is 4, debayering this requires 5 lines */
+@@ -215,6 +216,52 @@ void DebayerCpu::debayer8_GRGR_BGR888(uint8_t *dst, const uint8_t *src[])
+ 	}
+ }
+ 
++/*
++ * 2x2 binning of 8-bit Bayer data: B at (bRow, bCol) of each block, R at the
++ * opposite corner, the two G averaged. row0 and row1 are the block's lines.
++ */
++template<bool addAlphaByte, bool ccmEnabled, int bRow, int bCol>
++void DebayerCpu::debayer8_binned(uint8_t *dst, const uint8_t *row0, const uint8_t *row1)
++{
++	const uint8_t *rowB = bRow ? row1 : row0;
++	const uint8_t *rowR = bRow ? row0 : row1;
++	const int width = window_.width / 2;
++
++	for (int x = 0; x < width;) {
++		const int i = 2 * x;
++		STORE_PIXEL(rowB[i + bCol],
++			    (rowB[i + 1 - bCol] + rowR[i + bCol]) / 2,
++			    rowR[i + 1 - bCol])
++	}
++}
++
++#define SET_BINNED_METHOD(bRow, bCol)                                                          \
++	debayerBinned_ = addAlphaByte                                                          \
++		? (ccmEnabled ? &DebayerCpu::debayer8_binned<true, true, bRow, bCol>           \
++			      : &DebayerCpu::debayer8_binned<true, false, bRow, bCol>)          \
++		: (ccmEnabled ? &DebayerCpu::debayer8_binned<false, true, bRow, bCol>          \
++			      : &DebayerCpu::debayer8_binned<false, false, bRow, bCol>);
++
++int DebayerCpu::setBinnedFunction(BayerFormat::Order order, bool addAlphaByte, bool ccmEnabled)
++{
++	switch (order) {
++	case BayerFormat::BGGR:
++		SET_BINNED_METHOD(0, 0)
++		return 0;
++	case BayerFormat::GBRG:
++		SET_BINNED_METHOD(0, 1)
++		return 0;
++	case BayerFormat::GRBG:
++		SET_BINNED_METHOD(1, 0)
++		return 0;
++	case BayerFormat::RGGB:
++		SET_BINNED_METHOD(1, 1)
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer10_BGBG_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
+@@ -567,6 +614,8 @@ int DebayerCpu::setDebayerFunctions(PixelFormat inputFormat,
+ 		switch (bayerFormat.bitDepth) {
+ 		case 8:
+ 			SET_DEBAYER_METHODS(debayer8_BGBG_BGR888, debayer8_GRGR_BGR888)
++			if (binning_ && setBinnedFunction(bayerFormat.order, addAlphaByte, ccmEnabled))
++				return invalidFmt();
+ 			break;
+ 		case 10:
+ 			SET_DEBAYER_METHODS(debayer10_BGBG_BGR888, debayer10_GRGR_BGR888)
+@@ -667,6 +716,17 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * Bin 2x2 when the output fits twice into the input. Only for 8-bit
++	 * unpacked input with a 2-line pattern; anything else is cropped.
++	 */
++	const BayerFormat inBayer = BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
++	binning_ = inBayer.bitDepth == 8 &&
++		   inBayer.packing == BayerFormat::Packing::None &&
++		   inputConfig_.patternSize.height == 2 &&
++		   outputCfg.size.width * 2 <= inputCfg.size.width &&
++		   outputCfg.size.height * 2 <= inputCfg.size.height;
++
+ 	int ret = setDebayerFunctions(inputCfg.pixelFormat,
+ 				      outputCfg.pixelFormat,
+ 				      ccmEnabled);
+@@ -683,12 +743,15 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	 */
+ 	params_.gamma = 1.0;
+ 
+-	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
++	/* The window is in input pixels: twice the output size when binning */
++	const Size windowSize = binning_ ? outputCfg.size * 2 : outputCfg.size;
++	window_.x = ((inputCfg.size.width - windowSize.width) / 2) &
+ 		    ~(inputConfig_.patternSize.width - 1);
+-	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
++	window_.y = ((inputCfg.size.height - windowSize.height) / 2) &
+ 		    ~(inputConfig_.patternSize.height - 1);
+-	window_.width = outputCfg.size.width;
+-	window_.height = outputCfg.size.height;
++	window_.width = windowSize.width;
++	window_.height = windowSize.height;
++	LOG(Debayer, Debug) << "Window " << window_ << (binning_ ? ", 2x2 binning" : "");
+ 
+ 	/*
+ 	 * Set the stats window to the whole processed window. Its coordinates are
+@@ -825,10 +888,12 @@ void DebayerCpuThread::process(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ 	/* Adjust src to top left corner of the window */
+ 	src += (window.y + yStart_) * debayer_->inputConfig_.stride +
+ 	       window.x * debayer_->inputConfig_.bpp / 8;
+-	/* Adjust dst for yStart_ */
+-	dst += yStart_ * debayer_->outputConfig_.stride;
++	/* Adjust dst for yStart_; binning writes one output line per two input lines */
++	dst += (debayer_->binning_ ? yStart_ / 2 : yStart_) * debayer_->outputConfig_.stride;
+ 
+-	if (debayer_->inputConfig_.patternSize.height == 2)
++	if (debayer_->binning_)
++		process2Binned(frame, src, dst);
++	else if (debayer_->inputConfig_.patternSize.height == 2)
+ 		process2(frame, src, dst);
+ 	else
+ 		process4(frame, src, dst);
+@@ -905,6 +970,37 @@ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst
+ 	}
+ }
+ 
++/*
++ * Half-size output: two input lines per output line. Every block is inside
++ * the window, so no neighbouring lines or padding are needed and lines are
++ * copied without the padding process2() uses (the window may start at x=0).
++ */
++void DebayerCpuThread::process2Binned(uint32_t frame, const uint8_t *src, uint8_t *dst)
++{
++	const unsigned int outputStride = debayer_->outputConfig_.stride;
++	const unsigned int inputStride = debayer_->inputConfig_.stride;
++	const unsigned int width = debayer_->window_.width;
++	/* [0] unused, [1] first line of the block, [2] second line */
++	const uint8_t *linePointers[3];
++
++	for (unsigned int y = yStart_; y < yEnd_; y += 2) {
++		linePointers[1] = src;
++		linePointers[2] = src + inputStride;
++		if (enableInputMemcpy_) {
++			memcpy(lineBuffers_[0].data(), linePointers[1], width);
++			memcpy(lineBuffers_[1].data(), linePointers[2], width);
++			linePointers[1] = lineBuffers_[0].data();
++			linePointers[2] = lineBuffers_[1].data();
++		}
++		linePointers[0] = linePointers[1];
++
++		debayer_->stats_->processLine0(frame, y, linePointers, threadIndex_);
++		debayer_->debayerBinned(dst, linePointers[1], linePointers[2]);
++		src += 2 * inputStride;
++		dst += outputStride;
++	}
++}
++
+ void DebayerCpuThread::process4(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+ 	unsigned int outputStride = debayer_->outputConfig_.stride;
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index ae570893..0cc4a21c 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -87,6 +87,20 @@ private:
+ 	void debayer2(uint8_t *dst, const uint8_t *src[]) { (this->*debayer2_)(dst, src); }
+ 	void debayer3(uint8_t *dst, const uint8_t *src[]) { (this->*debayer3_)(dst, src); }
+ 
++	/*
++	 * Half-size output: each 2x2 Bayer block of two input lines becomes one
++	 * output pixel, so a small output keeps the whole field of view instead
++	 * of being cropped from the middle, at about a quarter of the work.
++	 */
++	using binnedFn = void (DebayerCpu::*)(uint8_t *dst, const uint8_t *row0, const uint8_t *row1);
++	void debayerBinned(uint8_t *dst, const uint8_t *row0, const uint8_t *row1)
++	{
++		(this->*debayerBinned_)(dst, row0, row1);
++	}
++	template<bool addAlphaByte, bool ccmEnabled, int bRow, int bCol>
++	void debayer8_binned(uint8_t *dst, const uint8_t *row0, const uint8_t *row1);
++	int setBinnedFunction(BayerFormat::Order order, bool addAlphaByte, bool ccmEnabled);
++
+ 	/* 8-bit raw bayer format */
+ 	template<bool addAlphaByte, bool ccmEnabled>
+ 	void debayer8_BGBG_BGR888(uint8_t *dst, const uint8_t *src[]);
+@@ -153,6 +167,8 @@ private:
+ 	debayerFn debayer1_;
+ 	debayerFn debayer2_;
+ 	debayerFn debayer3_;
++	binnedFn debayerBinned_;
++	bool binning_ = false;
+ 	Rectangle window_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+ 	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */

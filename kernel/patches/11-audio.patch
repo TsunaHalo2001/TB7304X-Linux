@@ -1,0 +1,997 @@
+diff --git a/sound/core/Kconfig b/sound/core/Kconfig
+index 12990d9a4..3dc4bfd78 100644
+--- a/sound/core/Kconfig
++++ b/sound/core/Kconfig
+@@ -156,7 +156,7 @@ config SND_VERBOSE_PRINTK
+ 
+ config SND_CTL_FAST_LOOKUP
+ 	bool "Fast lookup of control elements" if EXPERT
+-	default y
++	default n
+ 	select XARRAY_MULTI
+ 	help
+ 	  This option enables the faster lookup of control elements.
+diff --git a/sound/drivers/Kconfig b/sound/drivers/Kconfig
+index be3009746..7fa99c0e8 100644
+--- a/sound/drivers/Kconfig
++++ b/sound/drivers/Kconfig
+@@ -243,4 +243,11 @@ config SND_AC97_POWER_SAVE_DEFAULT
+ 
+ 	  See SND_AC97_POWER_SAVE for more details.
+ 
++config SND_MT6735
++	tristate "MediaTek MT6735 audio playback"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	select SND_PCM
++	help
++	  Playback through the MT6735 audio front end.
++
+ endif	# SND_DRIVERS
+diff --git a/sound/drivers/Makefile b/sound/drivers/Makefile
+index b60303180..c920cc295 100644
+--- a/sound/drivers/Makefile
++++ b/sound/drivers/Makefile
+@@ -23,4 +23,6 @@ obj-$(CONFIG_SND_MTPAV) += snd-mtpav.o
+ obj-$(CONFIG_SND_MTS64) += snd-mts64.o
+ obj-$(CONFIG_SND_PORTMAN2X4) += snd-portman2x4.o
+ 
++obj-$(CONFIG_SND_MT6735) += mt6735-audio.o
++
+ obj-$(CONFIG_SND) += opl3/ opl4/ mpu401/ vx/ pcsp/
+diff --git a/sound/drivers/mt6735-audio.c b/sound/drivers/mt6735-audio.c
+new file mode 100644
+index 000000000..2cc49d528
+--- /dev/null
++++ b/sound/drivers/mt6735-audio.c
+@@ -0,0 +1,951 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Audio playback for the MT6735 AFE: one 48 kHz stereo stream from memory to the
++ * I2S link towards the PMIC codec. Register sequences follow MediaTek's vendor
++ * driver.
++ *
++ * The speaker is powered by an external amplifier, on only during playback.
++ * Volume is software; hp_gain sets the fixed output gain below it. The default
++ * and ceiling are the -2 dB stock uses for the speaker. Headphones get their own
++ * gain plus digital attenuation, so full desktop volume stays a comfortable level.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/devm-helpers.h>
++#include <linux/dma-mapping.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/workqueue.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/of_platform.h>
++#include <linux/regmap.h>
++#include <linux/mfd/mt6397/core.h>
++#include <sound/core.h>
++#include <sound/initval.h>
++#include <sound/pcm.h>
++
++#define AUDIO_TOP_CON0		0x000
++#define AFE_DAC_CON0		0x010
++#define AFE_DAC_CON1		0x014
++#define AFE_CONN1		0x024
++#define AFE_CONN2		0x028
++#define AFE_CONN3		0x02c
++#define AFE_I2S_CON1		0x034
++#define AFE_I2S_CON2		0x038
++#define AFE_DL1_BASE		0x040
++#define AFE_DL1_CUR		0x044
++#define AFE_DL1_END		0x048
++#define AFE_VUL_BASE		0x080
++#define AFE_VUL_END		0x088
++#define AFE_VUL_CUR		0x08c
++#define AFE_ADDA_UL_SRC_CON0	0x114
++#define AFE_ADDA_NEWIF_CFG0	0x138
++#define AFE_ADDA_NEWIF_CFG1	0x13c
++#define AFE_ADDA_DL_SRC2_CON0	0x108
++#define AFE_ADDA_DL_SRC2_CON1	0x10c
++#define AFE_ADDA_UL_DL_CON0	0x124
++#define AFE_IRQ_MCU_CON		0x3a0
++#define AFE_IRQ_MCU_STATUS	0x3a4
++#define AFE_IRQ_MCU_CLR		0x3a8
++#define AFE_IRQ_MCU_CNT1	0x3ac
++#define AFE_IRQ_MCU_CNT2	0x3b0
++#define AFE_MEMIF_PBUF_SIZE	0x3d8
++
++#define RATE_48K		10	/* AFE sample rate code */
++
++/* PMIC codec registers */
++#define TOP_CKPDN_CON0_SET	0x023e
++#define TOP_CKPDN_CON0_CLR	0x0240
++#define TOP_CLKSQ		0x028a
++#define TOP_CLKSQ_SET		0x028c
++#define TOP_CLKSQ_CLR		0x028e
++#define ZCD_CON0		0x0800
++#define ZCD_CON1		0x0802
++#define ZCD_CON2		0x0804
++#define ZCD_CON3		0x0806
++#define LDO_CON2		0x0a04
++#define AUDENC_ANA_CON0		0x0cee
++#define AUDENC_ANA_CON3		0x0cf4
++#define AUDENC_ANA_CON4		0x0cf6
++#define AUDENC_ANA_CON6		0x0cfa
++#define AUDENC_ANA_CON9		0x0d00
++#define AUDENC_ANA_CON10	0x0d02
++#define AFE_UL_SRC0_CON0_H_P	0x200a
++#define AFE_UL_SRC0_CON0_L_P	0x200c
++#define AFE_PMIC_NEWIF_CFG2_P	0x203c
++#define AUDDEC_ANA_CON0		0x0cdc
++#define AUDDEC_ANA_CON1		0x0cde
++#define AUDDEC_ANA_CON4		0x0ce4
++#define AUDDEC_ANA_CON5		0x0ce6
++#define AUDDEC_ANA_CON6		0x0ce8
++#define AUDDEC_ANA_CON7		0x0cea
++#define AUDDEC_ANA_CON8		0x0cec
++#define AUDNCP_CLKDIV_CON0	0x0d04
++#define AUDNCP_CLKDIV_CON1	0x0d06
++#define AUDNCP_CLKDIV_CON2	0x0d08
++#define AUDNCP_CLKDIV_CON3	0x0d0a
++#define AUDNCP_CLKDIV_CON4	0x0d0c
++
++#define AFE_UL_DL_CON0_P	0x2000
++#define AFE_DL_SRC2_CON0_H_P	0x2002
++#define AFE_DL_SRC2_CON0_L_P	0x2004
++#define AFE_DL_SDM_CON1_P	0x2008
++#define PMIC_AFE_TOP_CON0_P	0x2012
++#define AFE_AUDIO_TOP_CON0_P	0x2014
++#define AFUNC_AUD_CON0_P	0x201c
++#define AFUNC_AUD_CON2_P	0x2020
++#define AFE_PMIC_NEWIF_CFG0_P	0x2038
++
++#define HP_GAIN_MUTE		0x0f9f
++/* Register value per gain index: 0 +8 dB ... 18 -10 dB; the -40 dB step is 0x1f, not 19 */
++#define HP_GAIN_REG(i)		((i) >= 19 ? 0x1f : (i))
++#define HP_GAIN(i)		((HP_GAIN_REG(i) << 7) | HP_GAIN_REG(i))
++
++/* Gain indexes: 0 is +8 dB, 18 is -10 dB, 19 is -40 dB. Larger is quieter. */
++#define HP_GAIN_LIMIT		10	/* -2 dB, stock's speaker level */
++#define HP_GAIN_DEFAULT		10	/* -2 dB, checked by ear on this speaker */
++#define HP_GAIN_MIN		19
++#define PHONES_GAIN_DEFAULT	18	/* -10 dB */
++
++/* Downlink digital gain, linear: 0xf74f is the stock full level */
++#define DL_GAIN_FULL		0xf74f
++#define DL_GAIN_PHONES		0x54d4	/* -9.3 dB, chosen by ear with phones_gain 18 */
++
++/* The sound chip's 26 MHz comes from an RF clock buffer, switched through the SPM's BSI generator */
++#define SPM_POWERON_CONFIG	0x000
++#define SPM_REGWR_KEY		0x0b160001
++#define SPM_BSI_GEN		0x620
++#define SPM_BSI_EN_SR		0x624
++#define BSI_CW_LEN		30
++#define BSI_CW_BUF_CONN		BIT(4)	/* Wi-Fi and Bluetooth: always kept on */
++#define BSI_CW_BUF_AUDIO	BIT(6)
++#define BSI_CW(bufs)		((252u << 20) | (0x01e8f & ~0x70u) | (bufs))
++
++struct mt6735_audio;
++static void output_gain_apply(void);
++
++/* Separate gains: a level fine for the speaker could hurt through headphones */
++#define JACK_PULLEN		0x030	/* GPIO 12 in IOCFG2 */
++#define JACK_PULLEN_BIT		BIT(23)
++
++static unsigned int hp_gain = HP_GAIN_DEFAULT;
++static unsigned int phones_gain = PHONES_GAIN_DEFAULT;
++static unsigned int phones_dl_gain = DL_GAIN_PHONES;
++
++static int gain_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int gain;
++	int ret = kstrtouint(val, 0, &gain);
++
++	if (ret)
++		return ret;
++	if (gain < HP_GAIN_LIMIT || gain > HP_GAIN_MIN)
++		return -EINVAL;
++	*(unsigned int *)kp->arg = gain;
++	output_gain_apply();
++	return 0;
++}
++
++static const struct kernel_param_ops gain_ops = {
++	.set = gain_set,
++	.get = param_get_uint,
++};
++
++static int dl_gain_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int gain;
++	int ret = kstrtouint(val, 0, &gain);
++
++	if (ret)
++		return ret;
++	if (gain > DL_GAIN_FULL)
++		return -EINVAL;
++	*(unsigned int *)kp->arg = gain;
++	output_gain_apply();
++	return 0;
++}
++
++static const struct kernel_param_ops dl_gain_ops = {
++	.set = dl_gain_set,
++	.get = param_get_uint,
++};
++module_param_cb(hp_gain, &gain_ops, &hp_gain, 0644);
++MODULE_PARM_DESC(hp_gain, "Speaker output gain index: 10 -2 dB (default, loudest allowed), 18 -10 dB, 19 -40 dB");
++module_param_cb(phones_gain, &gain_ops, &phones_gain, 0644);
++MODULE_PARM_DESC(phones_gain, "Headphone output gain index: 10 -2 dB (loudest allowed), 18 -10 dB (default), 19 -40 dB");
++module_param_cb(phones_dl_gain, &dl_gain_ops, &phones_dl_gain, 0644);
++MODULE_PARM_DESC(phones_dl_gain, "Headphone digital gain, linear: 0xf74f (63311) full, default 0x54d4 (-9.3 dB)");
++static unsigned int mic_gain = 5;
++module_param(mic_gain, uint, 0644);
++MODULE_PARM_DESC(mic_gain, "Microphone gain: 0 0 dB, 1 6 dB, 2 12 dB, 3 18 dB, 4 24 dB, 5 30 dB (default, the maximum)");
++static bool amp = true;
++module_param(amp, bool, 0644);
++MODULE_PARM_DESC(amp, "Use the speaker amplifier during playback");
++
++struct mt6735_audio {
++	struct device *dev;
++	void __iomem *base;
++	void __iomem *spm;
++	struct gpio_desc *amp_gpio;
++	struct clk *clk;
++	struct regmap *pmic;
++	u32 top_saved;
++	struct snd_pcm_substream *substream;
++	struct snd_pcm_substream *capture;
++	struct mutex lock;	/* Shared clocks and PMIC blocks */
++	int users;
++	u32 ldo_saved;
++	struct gpio_desc *jack_gpio;
++	struct delayed_work jack_work;
++	bool jack_in;
++	int jack_irq;
++	bool jack_irq_off;	/* Polling instead: audio couples onto the pin while plugged */
++	bool playing;		/* Between prepare and close */
++	bool mic_on;
++	bool codec_on;
++	bool amp_on;
++};
++
++struct pmic_seq {
++	u16 reg;
++	u16 val;
++	u16 mask;
++};
++
++static void pmic_run(struct mt6735_audio *a, const struct pmic_seq *s, int n)
++{
++	for (; n--; s++)
++		regmap_update_bits(a->pmic, s->reg, s->mask, s->val);
++}
++
++static const struct pmic_seq codec_on_seq[] = {
++	/* Digital path at 48 kHz */
++	{ AFUNC_AUD_CON2_P, 0x0006, 0xffff },
++	{ AFUNC_AUD_CON0_P, 0xc3a1, 0xffff },
++	{ AFUNC_AUD_CON2_P, 0x0003, 0xffff },
++	{ AFUNC_AUD_CON2_P, 0x000b, 0xffff },
++	{ AFE_DL_SDM_CON1_P, 0x001e, 0xffff },
++	{ AFE_PMIC_NEWIF_CFG0_P, (8 << 12) | 0x330, 0xffff },
++	{ AFE_DL_SRC2_CON0_H_P, (8 << 12) | 0x300, 0xffff },
++	{ AFE_DL_SRC2_CON0_L_P, 0x0001, 0xffff },
++	{ PMIC_AFE_TOP_CON0_P, 0x0000, 0xffff },
++	/* Charge pump and LDOs */
++	{ AUDNCP_CLKDIV_CON1, 0x0001, 0xffff },
++	{ AUDNCP_CLKDIV_CON2, 0x002b, 0xffff },
++	{ AUDNCP_CLKDIV_CON0, 0x0001, 0xffff },
++	{ AUDNCP_CLKDIV_CON4, 0x0000, 0xffff },
++	{ AUDNCP_CLKDIV_CON3, 0x0000, 0xffff },
++	{ AUDDEC_ANA_CON6, 0x0a41, 0xfeeb },
++	{ AUDDEC_ANA_CON6, 0x2ac1, 0xfeeb },
++	{ AUDDEC_ANA_CON7, 0x8000, 0x8000 },
++	{ ZCD_CON0, 0x0000, 0xffff },
++	{ AUDDEC_ANA_CON0, 0xe080, 0xffff },
++	{ AUDDEC_ANA_CON6, 0x2ac0, 0xfeeb },
++	{ AUDDEC_ANA_CON4, 0x0700, 0xffff },
++	{ AUDDEC_ANA_CON5, 0x5490, 0xffff },
++	/* Output muted while it comes up */
++	{ ZCD_CON2, HP_GAIN_MUTE, 0xffff },
++	{ ZCD_CON3, 0x001f, 0xffff },
++	{ AUDDEC_ANA_CON1, 0x0480, 0xffff },
++	{ AUDDEC_ANA_CON1, 0x1480, 0xffff },
++	{ AUDDEC_ANA_CON0, 0xe090, 0xffff },
++	{ AUDDEC_ANA_CON1, 0x14a0, 0xffff },
++	{ AUDDEC_ANA_CON6, 0x2ac2, 0xfeeb },
++	{ AUDDEC_ANA_CON0, 0xe09f, 0xffff },
++	{ AUDDEC_ANA_CON0, 0xf49f, 0xffff },
++	{ AUDDEC_ANA_CON0, 0xf4ff, 0xffff },
++	{ AUDDEC_ANA_CON1, 0x1480, 0xffff },
++	{ AUDDEC_ANA_CON1, 0x0480, 0xffff },
++	{ AUDDEC_ANA_CON0, 0xf46f, 0xffff },
++	{ AUDDEC_ANA_CON4, 0x0300, 0xffff },
++};
++
++static const struct pmic_seq codec_off_seq[] = {
++	{ ZCD_CON1, HP_GAIN_MUTE, 0xffff },
++	{ ZCD_CON2, HP_GAIN_MUTE, 0xffff },
++	{ AUDDEC_ANA_CON0, 0xf40f, 0xffff },
++	{ AUDDEC_ANA_CON4, 0x0000, 0xffff },
++	{ AUDDEC_ANA_CON0, 0x0000, 0xffff },
++	{ AUDDEC_ANA_CON6, 0x2ac0, 0xfeeb },
++	{ AUDDEC_ANA_CON7, 0x0000, 0x8000 },
++	{ AUDDEC_ANA_CON6, 0x0001, 0xfeeb },
++	{ AFE_DL_SRC2_CON0_L_P, 0x0000, 0xffff },
++	{ AUDNCP_CLKDIV_CON0, 0x0000, 0xffff },
++	{ AUDNCP_CLKDIV_CON1, 0x0000, 0xffff },
++	{ AUDNCP_CLKDIV_CON3, 0x0001, 0xffff },
++};
++
++/* Handset microphone on ADC1 through preamp 1, AC coupled, MICBIAS0 at 1.9 V */
++static const struct pmic_seq mic_on_seq[] = {
++	{ AUDDEC_ANA_CON6, 0x0004, 0x0004 },
++	{ AUDENC_ANA_CON3, 0x0000, 0xffff },
++	{ AUDDEC_ANA_CON6, 0x0104, 0x0104 },
++	{ AUDDEC_ANA_CON7, 0x0006, 0x0006 },
++	{ AUDENC_ANA_CON6, 0x0555, 0xffff },
++	{ AUDENC_ANA_CON4, 0x0800, 0xffff },
++	{ AUDENC_ANA_CON9, 0x0000, 0x0006 },
++	{ AUDENC_ANA_CON9, 0x0711, 0xff19 },
++	{ AUDENC_ANA_CON3, 0x0800, 0xf900 },
++	{ AUDENC_ANA_CON0, 0x0041, 0x00c1 },
++	{ AUDENC_ANA_CON0, 0x0541, 0xffff },
++	{ PMIC_AFE_TOP_CON0_P, 0x0000, 0xffff },
++	{ AFE_UL_SRC0_CON0_H_P, (3 << 3) | (3 << 1), 0x001f },
++	{ AFE_UL_SRC0_CON0_L_P, 0x0001, 0xffff },
++};
++
++static const struct pmic_seq mic_off_seq[] = {
++	{ AFE_UL_SRC0_CON0_L_P, 0x0000, 0xffff },
++	{ AUDENC_ANA_CON0, 0x0041, 0xffff },
++	{ AUDENC_ANA_CON3, 0x0000, 0xffff },
++	{ AUDENC_ANA_CON10, 0x0000, 0x000f },
++	{ AUDENC_ANA_CON0, 0x0000, 0xffff },
++	{ AUDENC_ANA_CON4, 0x0000, 0xffff },
++	{ AUDENC_ANA_CON6, 0x2020, 0xffff },
++	{ AUDENC_ANA_CON9, 0x0700, 0xff19 },
++	{ AUDDEC_ANA_CON7, 0x0000, 0x0006 },
++	{ AUDDEC_ANA_CON6, 0x0004, 0x0104 },
++	{ AUDENC_ANA_CON3, 0x0000, 0xffff },
++	{ AUDDEC_ANA_CON6, 0x0000, 0x0104 },
++};
++
++static void amp_set(struct mt6735_audio *a, bool on);
++
++static struct mt6735_audio *live_audio;	/* Set while the output stage is on */
++
++static void dl_gain_write(struct mt6735_audio *a, unsigned int gain)
++{
++	writel(gain << 16, a->base + AFE_ADDA_DL_SRC2_CON1);
++}
++
++static void output_gain_apply(void)
++{
++	struct mt6735_audio *a = READ_ONCE(live_audio);
++	unsigned int gain;
++
++	if (!a)
++		return;
++	gain = a->jack_in ? phones_gain : hp_gain;
++	dl_gain_write(a, a->jack_in ? phones_dl_gain : DL_GAIN_FULL);
++	regmap_write(a->pmic, ZCD_CON2, HP_GAIN(gain));
++	/* Stock also opens this gain during speaker playback */
++	regmap_write(a->pmic, ZCD_CON1, HP_GAIN(gain));
++}
++
++/*
++ * With no pull on the pin, playback through headphones couples onto it and it
++ * toggles thousands of times a second. So edges only start things: the state
++ * comes from sampling, and while plugged the interrupt stays off and the pin is
++ * polled. Plugged needs half the samples low, unplugged needs all of them high.
++ */
++#define JACK_SAMPLES		20
++#define JACK_POLL_MS		250
++
++static bool jack_sample(struct mt6735_audio *a)
++{
++	int i, low = 0;
++
++	for (i = 0; i < JACK_SAMPLES; i++) {
++		low += gpiod_get_value_cansleep(a->jack_gpio);	/* Active low: 1 means pin low */
++		usleep_range(1000, 2000);
++	}
++	return a->jack_in ? low > 0 : low >= JACK_SAMPLES / 2;
++}
++
++/* Headphones plugged: speaker off and quiet first, never the other way round */
++static void jack_update(struct mt6735_audio *a)
++{
++	bool in = jack_sample(a);
++
++	if (in == a->jack_in) {
++		/* A bounce: undo what the interrupt did at the first edge */
++		output_gain_apply();
++		if (!in && a->playing && amp)
++			amp_set(a, true);
++		return;
++	}
++	dev_info(a->dev, "headphones %s\n", in ? "plugged in" : "unplugged");
++	if (in) {
++		amp_set(a, false);
++		a->jack_in = true;
++		output_gain_apply();
++	} else {
++		a->jack_in = false;
++		output_gain_apply();
++		if (a->playing && amp)
++			amp_set(a, true);
++	}
++}
++
++static void jack_worker(struct work_struct *work)
++{
++	struct mt6735_audio *a = container_of(work, struct mt6735_audio, jack_work.work);
++
++	mutex_lock(&a->lock);
++	jack_update(a);
++	if (a->jack_in) {
++		schedule_delayed_work(&a->jack_work, msecs_to_jiffies(JACK_POLL_MS));
++	} else if (a->jack_irq_off) {
++		a->jack_irq_off = false;
++		enable_irq(a->jack_irq);
++	}
++	mutex_unlock(&a->lock);
++}
++
++/*
++ * A plug is acted on at the first edge, before any sampling: ears can't wait.
++ * Runs in a thread, so the PMIC can be reached from here.
++ */
++static irqreturn_t jack_irq(int irq, void *data)
++{
++	struct mt6735_audio *a = data;
++
++	if (gpiod_get_value_cansleep(a->jack_gpio)) {
++		gpiod_set_value_cansleep(a->amp_gpio, 0);
++		if (READ_ONCE(live_audio)) {
++			dl_gain_write(a, phones_dl_gain);
++			regmap_write(a->pmic, ZCD_CON2, HP_GAIN(phones_gain));
++			regmap_write(a->pmic, ZCD_CON1, HP_GAIN(phones_gain));
++		}
++	}
++	a->jack_irq_off = true;
++	disable_irq_nosync(irq);
++	schedule_delayed_work(&a->jack_work, msecs_to_jiffies(50));
++	return IRQ_HANDLED;
++}
++
++/* AFE_AUDIO_TOP_CON0 values from the vendor driver: clocks of the blocks in use */
++static void pmic_top_update(struct mt6735_audio *a)
++{
++	regmap_write(a->pmic, AFE_AUDIO_TOP_CON0_P,
++		     a->codec_on && a->mic_on ? 0x0000 : a->mic_on ? 0x005a : 0x003a);
++}
++
++static void mic_on(struct mt6735_audio *a)
++{
++	if (a->mic_on)
++		return;
++	regmap_read(a->pmic, LDO_CON2, &a->ldo_saved);
++	regmap_write(a->pmic, LDO_CON2, 0x8102);
++	a->mic_on = true;
++	pmic_top_update(a);
++	pmic_run(a, mic_on_seq, ARRAY_SIZE(mic_on_seq));
++	regmap_update_bits(a->pmic, AUDENC_ANA_CON10, 0x0007, min(mic_gain, 5U));
++}
++
++static void mic_off(struct mt6735_audio *a)
++{
++	if (!a->mic_on)
++		return;
++	pmic_run(a, mic_off_seq, ARRAY_SIZE(mic_off_seq));
++	regmap_write(a->pmic, LDO_CON2, a->ldo_saved);
++	a->mic_on = false;
++	if (a->codec_on)
++		pmic_top_update(a);
++}
++
++static int clk_buf_set(struct mt6735_audio *a, bool audio);
++
++/* Clocks and links both directions need */
++static int shared_get(struct mt6735_audio *a)
++{
++	int ret = 0;
++
++	mutex_lock(&a->lock);
++	if (a->users == 0) {
++		ret = clk_buf_set(a, true);
++		if (ret)
++			goto out;
++		/* The clock gates as stock has them during playback, with the ADC's opened */
++		a->top_saved = readl(a->base + AUDIO_TOP_CON0);
++		writel(0x080c4340, a->base + AUDIO_TOP_CON0);
++		regmap_update_bits(a->pmic, TOP_CLKSQ, 0x0001, 0x0001);
++		regmap_update_bits(a->pmic, TOP_CLKSQ_SET, 0x0001, 0x0001);
++		regmap_update_bits(a->pmic, TOP_CKPDN_CON0_CLR, 0x7000, 0x7000);
++		regmap_update_bits(a->pmic, AUDDEC_ANA_CON8, 0x0002, 0x0000);
++		regmap_update_bits(a->pmic, AFE_PMIC_NEWIF_CFG2_P, 0x8000, 0x8000);
++		regmap_write(a->pmic, AFE_UL_DL_CON0_P, 0x0001);
++	}
++	a->users++;
++out:
++	mutex_unlock(&a->lock);
++	return ret;
++}
++
++static void shared_put(struct mt6735_audio *a)
++{
++	mutex_lock(&a->lock);
++	if (--a->users == 0) {
++		regmap_write(a->pmic, AFE_UL_DL_CON0_P, 0x0000);
++		regmap_update_bits(a->pmic, AFE_AUDIO_TOP_CON0_P, 0x00e4, 0x00e4);
++		regmap_update_bits(a->pmic, AUDDEC_ANA_CON8, 0x0002, 0x0002);
++		regmap_update_bits(a->pmic, TOP_CLKSQ_CLR, 0x0001, 0x0001);
++		regmap_update_bits(a->pmic, TOP_CLKSQ, 0x0001, 0x0000);
++		regmap_update_bits(a->pmic, TOP_CKPDN_CON0_SET, 0x7000, 0x7000);
++		writel(a->top_saved, a->base + AUDIO_TOP_CON0);
++		clk_buf_set(a, false);
++	}
++	mutex_unlock(&a->lock);
++}
++
++static void codec_on(struct mt6735_audio *a)
++{
++	if (a->codec_on)
++		return;
++	a->codec_on = true;
++	pmic_top_update(a);
++	pmic_run(a, codec_on_seq, ARRAY_SIZE(codec_on_seq));
++	usleep_range(1000, 2000);
++	WRITE_ONCE(live_audio, a);
++	output_gain_apply();
++}
++
++static void codec_off(struct mt6735_audio *a)
++{
++	if (!a->codec_on)
++		return;
++	WRITE_ONCE(live_audio, NULL);
++	pmic_run(a, codec_off_seq, ARRAY_SIZE(codec_off_seq));
++	a->codec_on = false;
++	if (a->mic_on)
++		pmic_top_update(a);
++}
++
++static void amp_set(struct mt6735_audio *a, bool on)
++{
++	gpiod_set_value_cansleep(a->amp_gpio, on);
++	a->amp_on = on;
++}
++
++/* Vendor spm_ap_bsi_gen(): each 3 bits of the control word take two clock phases */
++static int clk_buf_set(struct mt6735_audio *a, bool audio)
++{
++	u32 cw = BSI_CW(BSI_CW_BUF_CONN | (audio ? BSI_CW_BUF_AUDIO : 0));
++	u32 cfg[5] = { 0x20000000 };	/* EN, CLK, D0, D1, D2 */
++	int bit = 29, i, n;
++
++	for (i = BSI_CW_LEN - 1; i >= 0; i -= 3) {
++		u32 d0 = (cw >> (i - 2)) & 1, d1 = (cw >> (i - 1)) & 1, d2 = (cw >> i) & 1;
++		int phase;
++
++		for (phase = 0; phase < 2; phase++) {
++			bit--;
++			cfg[0] |= BIT(bit);
++			if (phase)
++				cfg[1] |= BIT(bit);
++			cfg[2] |= d0 << bit;
++			cfg[3] |= d1 << bit;
++			cfg[4] |= d2 << bit;
++		}
++	}
++	bit--;
++	cfg[0] |= BIT(bit);
++	bit--;
++
++	writel(SPM_REGWR_KEY, a->spm + SPM_POWERON_CONFIG);
++	for (n = 0; n < 5; n++)
++		writel(cfg[n], a->spm + SPM_BSI_EN_SR + n * 4);
++	writel(readl(a->spm + SPM_BSI_GEN) | BIT(0), a->spm + SPM_BSI_GEN);
++	for (n = 0; readl(a->spm + SPM_BSI_GEN) & BIT(0); n++) {
++		if (n > 1000)
++			return -ETIMEDOUT;
++		usleep_range(10, 20);
++	}
++	return 0;
++}
++
++static void afe_update(struct mt6735_audio *a, u32 reg, u32 mask, u32 val)
++{
++	writel((readl(a->base + reg) & ~mask) | val, a->base + reg);
++}
++
++static irqreturn_t mt6735_audio_irq(int irq, void *data)
++{
++	struct mt6735_audio *a = data;
++	u32 status = readl(a->base + AFE_IRQ_MCU_STATUS);
++
++	if (!(status & (BIT(0) | BIT(1))))
++		return IRQ_NONE;
++
++	writel(status & (BIT(0) | BIT(1)), a->base + AFE_IRQ_MCU_CLR);
++	if ((status & BIT(0)) && a->substream)
++		snd_pcm_period_elapsed(a->substream);
++	if ((status & BIT(1)) && a->capture)
++		snd_pcm_period_elapsed(a->capture);
++	return IRQ_HANDLED;
++}
++
++static const struct snd_pcm_hardware mt6735_hw = {
++	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_48000,
++	.rate_min = 48000,
++	.rate_max = 48000,
++	.channels_min = 2,
++	.channels_max = 2,
++	.buffer_bytes_max = SZ_64K,
++	.period_bytes_min = SZ_1K,
++	.period_bytes_max = SZ_32K,
++	.periods_min = 2,
++	.periods_max = 16,
++};
++
++static int mt6735_open(struct snd_pcm_substream *substream)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++	int ret;
++
++	ret = shared_get(a);
++	if (ret)
++		return ret;
++	substream->runtime->hw = mt6735_hw;
++	a->substream = substream;
++	return 0;
++}
++
++static int mt6735_close(struct snd_pcm_substream *substream)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++
++	mutex_lock(&a->lock);
++	a->playing = false;
++	amp_set(a, false);
++	codec_off(a);
++	mutex_unlock(&a->lock);
++	a->substream = NULL;
++	shared_put(a);
++	return 0;
++}
++
++static int mt6735_prepare(struct snd_pcm_substream *substream)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++	struct snd_pcm_runtime *rt = substream->runtime;
++
++	writel(rt->dma_addr, a->base + AFE_DL1_BASE);
++	writel(rt->dma_addr + snd_pcm_lib_buffer_bytes(substream) - 1, a->base + AFE_DL1_END);
++
++	afe_update(a, AFE_MEMIF_PBUF_SIZE, 0x30000, 0);		/* 16 bit samples */
++	afe_update(a, AFE_DAC_CON1, 0xf | BIT(21), RATE_48K);	/* 48 kHz, stereo */
++
++	/* Downlink source: 48 kHz, as the vendor driver sets it */
++	writel((8U << 28) | (3 << 24) | (3 << 11) | BIT(1), a->base + AFE_ADDA_DL_SRC2_CON0);
++	dl_gain_write(a, a->jack_in ? phones_dl_gain : DL_GAIN_FULL);
++	/* 48 kHz, I2S format, 16 bit, not yet enabled */
++	writel((RATE_48K << 8) | (1 << 3), a->base + AFE_I2S_CON1);
++
++	writel(rt->period_size, a->base + AFE_IRQ_MCU_CNT1);
++	afe_update(a, AFE_IRQ_MCU_CON, 0xf0, RATE_48K << 4);
++
++	mutex_lock(&a->lock);
++	codec_on(a);
++	a->playing = true;
++	if (amp && !a->amp_on && !a->jack_in) {
++		amp_set(a, true);
++		usleep_range(25000, 30000);
++	}
++	mutex_unlock(&a->lock);
++	return 0;
++}
++
++static int mt6735_trigger(struct snd_pcm_substream *substream, int cmd)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++		/* Route memory DL1 (I05, I06) to the DAC outputs (O03, O04) */
++		afe_update(a, AFE_CONN1, BIT(21), BIT(21));
++		afe_update(a, AFE_CONN2, BIT(6), BIT(6));
++
++		afe_update(a, AFE_ADDA_DL_SRC2_CON0, BIT(0), BIT(0));
++		afe_update(a, AFE_I2S_CON1, BIT(0), BIT(0));
++		afe_update(a, AFE_ADDA_UL_DL_CON0, BIT(0), BIT(0));
++
++		writel(BIT(0), a->base + AFE_IRQ_MCU_CLR);
++		afe_update(a, AFE_IRQ_MCU_CON, BIT(0), BIT(0));
++		afe_update(a, AFE_DAC_CON0, BIT(1) | BIT(0), BIT(1) | BIT(0));
++		return 0;
++	case SNDRV_PCM_TRIGGER_STOP:
++		afe_update(a, AFE_DAC_CON0, BIT(1), 0);
++		if (!(readl(a->base + AFE_DAC_CON0) & BIT(3)))
++			afe_update(a, AFE_DAC_CON0, BIT(0), 0);
++		afe_update(a, AFE_IRQ_MCU_CON, BIT(0), 0);
++		writel(BIT(0), a->base + AFE_IRQ_MCU_CLR);
++
++		if (!(readl(a->base + AFE_I2S_CON2) & BIT(0)))
++			afe_update(a, AFE_ADDA_UL_DL_CON0, BIT(0), 0);
++		afe_update(a, AFE_I2S_CON1, BIT(0), 0);
++		afe_update(a, AFE_ADDA_DL_SRC2_CON0, BIT(0), 0);
++
++		afe_update(a, AFE_CONN1, BIT(21), 0);
++		afe_update(a, AFE_CONN2, BIT(6), 0);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static snd_pcm_uframes_t mt6735_pointer(struct snd_pcm_substream *substream)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++	struct snd_pcm_runtime *rt = substream->runtime;
++	u32 cur = readl(a->base + AFE_DL1_CUR);
++
++	if (cur < rt->dma_addr)
++		return 0;
++	return bytes_to_frames(rt, cur - rt->dma_addr) % rt->buffer_size;
++}
++
++static const struct snd_pcm_ops mt6735_pcm_ops = {
++	.open = mt6735_open,
++	.close = mt6735_close,
++	.prepare = mt6735_prepare,
++	.trigger = mt6735_trigger,
++	.pointer = mt6735_pointer,
++};
++
++static const struct snd_pcm_hardware mt6735_capture_hw = {
++	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_48000,
++	.rate_min = 48000,
++	.rate_max = 48000,
++	.channels_min = 1,
++	.channels_max = 1,
++	.buffer_bytes_max = SZ_64K,
++	.period_bytes_min = SZ_1K,
++	.period_bytes_max = SZ_32K,
++	.periods_min = 2,
++	.periods_max = 16,
++};
++
++static int mt6735_capture_open(struct snd_pcm_substream *substream)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++	int ret = shared_get(a);
++
++	if (ret)
++		return ret;
++	substream->runtime->hw = mt6735_capture_hw;
++	a->capture = substream;
++	return 0;
++}
++
++static int mt6735_capture_close(struct snd_pcm_substream *substream)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++
++	mutex_lock(&a->lock);
++	mic_off(a);
++	mutex_unlock(&a->lock);
++	a->capture = NULL;
++	shared_put(a);
++	return 0;
++}
++
++static int mt6735_capture_prepare(struct snd_pcm_substream *substream)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++	struct snd_pcm_runtime *rt = substream->runtime;
++
++	writel(rt->dma_addr, a->base + AFE_VUL_BASE);
++	writel(rt->dma_addr + snd_pcm_lib_buffer_bytes(substream) - 1, a->base + AFE_VUL_END);
++
++	afe_update(a, AFE_MEMIF_PBUF_SIZE, 0xc00000, 0);	/* 16 bit samples */
++	afe_update(a, AFE_DAC_CON1, 0xf0000 | BIT(27), (RATE_48K << 16) | BIT(27));	/* 48 kHz, mono */
++
++	afe_update(a, AFE_ADDA_UL_SRC_CON0, 0x1e0000, (3 << 19) | (3 << 17));
++	writel(0x03f87201, a->base + AFE_ADDA_NEWIF_CFG0);
++	afe_update(a, AFE_ADDA_NEWIF_CFG1, 0xc00, 3 << 10);
++	/* 48 kHz, I2S format, 16 bit, low jitter, not yet enabled */
++	writel((RATE_48K << 8) | (1 << 3) | BIT(12), a->base + AFE_I2S_CON2);
++
++	writel(rt->period_size, a->base + AFE_IRQ_MCU_CNT2);
++	afe_update(a, AFE_IRQ_MCU_CON, 0xf00, RATE_48K << 8);
++
++	mutex_lock(&a->lock);
++	mic_on(a);
++	mutex_unlock(&a->lock);
++	return 0;
++}
++
++static int mt6735_capture_trigger(struct snd_pcm_substream *substream, int cmd)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++		/* Route the ADC (I03) to memory VUL (O09) */
++		afe_update(a, AFE_CONN3, BIT(0), BIT(0));
++		afe_update(a, AFE_ADDA_UL_SRC_CON0, BIT(0), BIT(0));
++		afe_update(a, AFE_ADDA_UL_DL_CON0, BIT(0), BIT(0));
++		afe_update(a, AFE_I2S_CON2, BIT(0), BIT(0));
++		writel(BIT(1), a->base + AFE_IRQ_MCU_CLR);
++		afe_update(a, AFE_IRQ_MCU_CON, BIT(1), BIT(1));
++		afe_update(a, AFE_DAC_CON0, BIT(3) | BIT(0), BIT(3) | BIT(0));
++		return 0;
++	case SNDRV_PCM_TRIGGER_STOP:
++		afe_update(a, AFE_DAC_CON0, BIT(3), 0);
++		if (!(readl(a->base + AFE_DAC_CON0) & BIT(1)))
++			afe_update(a, AFE_DAC_CON0, BIT(0), 0);
++		afe_update(a, AFE_IRQ_MCU_CON, BIT(1), 0);
++		writel(BIT(1), a->base + AFE_IRQ_MCU_CLR);
++		afe_update(a, AFE_I2S_CON2, BIT(0), 0);
++		if (!(readl(a->base + AFE_I2S_CON1) & BIT(0)))
++			afe_update(a, AFE_ADDA_UL_DL_CON0, BIT(0), 0);
++		afe_update(a, AFE_ADDA_UL_SRC_CON0, BIT(0), 0);
++		afe_update(a, AFE_CONN3, BIT(0), 0);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static snd_pcm_uframes_t mt6735_capture_pointer(struct snd_pcm_substream *substream)
++{
++	struct mt6735_audio *a = snd_pcm_substream_chip(substream);
++	struct snd_pcm_runtime *rt = substream->runtime;
++	u32 cur = readl(a->base + AFE_VUL_CUR);
++
++	if (cur < rt->dma_addr)
++		return 0;
++	return bytes_to_frames(rt, cur - rt->dma_addr) % rt->buffer_size;
++}
++
++static const struct snd_pcm_ops mt6735_capture_ops = {
++	.open = mt6735_capture_open,
++	.close = mt6735_capture_close,
++	.prepare = mt6735_capture_prepare,
++	.trigger = mt6735_capture_trigger,
++	.pointer = mt6735_capture_pointer,
++};
++
++static int mt6735_audio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct platform_device *pmic;
++	struct mt6397_chip *chip;
++	struct device_node *np;
++	struct resource *res;
++	void __iomem *iocfg;
++	struct mt6735_audio *a;
++	struct snd_card *card;
++	struct snd_pcm *pcm;
++	int irq, ret;
++
++	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	ret = snd_devm_card_new(dev, SNDRV_DEFAULT_IDX1, "tb7304x", THIS_MODULE, sizeof(*a), &card);
++	if (ret)
++		return ret;
++	a = card->private_data;
++	a->dev = dev;
++
++	a->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(a->base))
++		return PTR_ERR(a->base);
++
++	/* Shared with the power domain driver, so not requested */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	a->spm = res ? devm_ioremap(dev, res->start, resource_size(res)) : NULL;
++	if (!a->spm)
++		return -ENOMEM;
++
++	a->amp_gpio = devm_gpiod_get(dev, "amp", GPIOD_OUT_LOW);
++	if (IS_ERR(a->amp_gpio))
++		return PTR_ERR(a->amp_gpio);
++
++	a->jack_gpio = devm_gpiod_get(dev, "jack", GPIOD_IN);
++	if (IS_ERR(a->jack_gpio))
++		return PTR_ERR(a->jack_gpio);
++
++	/*
++	 * The jack switch has its own pull-up, and the internal one masks it. DT's
++	 * bias-disable can't turn that off here: mtk_pinconf_bias_set_combo() tries
++	 * the RSEL method first, which reports success without touching a thing.
++	 */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 2);
++	iocfg = res ? devm_ioremap(dev, res->start, resource_size(res)) : NULL;
++	if (!iocfg)
++		return -ENOMEM;
++	writel(readl(iocfg + JACK_PULLEN) & ~JACK_PULLEN_BIT, iocfg + JACK_PULLEN);
++	msleep(50);	/* The pin rises slowly on the switch's pull-up */
++
++	a->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(a->clk))
++		return PTR_ERR(a->clk);
++
++	np = of_parse_phandle(dev->of_node, "mediatek,pmic", 0);
++	pmic = np ? of_find_device_by_node(np) : NULL;
++	of_node_put(np);
++	chip = pmic ? platform_get_drvdata(pmic) : NULL;
++	if (!chip)
++		return -EPROBE_DEFER;
++	a->pmic = chip->regmap;
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++	writel(0xff, a->base + AFE_IRQ_MCU_CLR);
++	ret = devm_request_irq(dev, irq, mt6735_audio_irq, 0, "mt6735-audio", a);
++	if (ret)
++		return ret;
++
++	mutex_init(&a->lock);
++	a->jack_in = jack_sample(a);
++	dev_info(dev, "headphones %s\n", a->jack_in ? "plugged in" : "unplugged");
++	ret = devm_delayed_work_autocancel(dev, &a->jack_work, jack_worker);
++	if (ret)
++		return ret;
++	a->jack_irq = gpiod_to_irq(a->jack_gpio);
++	ret = devm_request_threaded_irq(dev, a->jack_irq, NULL, jack_irq,
++					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
++					"mt6735-jack", a);
++	if (ret)
++		return ret;
++	/* Plugged at boot: no edge is coming, so start polling */
++	if (a->jack_in) {
++		a->jack_irq_off = true;
++		disable_irq(a->jack_irq);
++		schedule_delayed_work(&a->jack_work, msecs_to_jiffies(JACK_POLL_MS));
++	}
++	ret = snd_pcm_new(card, "MT6735", 0, 1, 1, &pcm);
++	if (ret)
++		return ret;
++	pcm->private_data = a;
++	strscpy(pcm->name, "MT6735 DL1", sizeof(pcm->name));
++	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &mt6735_pcm_ops);
++	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &mt6735_capture_ops);
++	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV, dev, SZ_64K, SZ_64K);
++
++	strscpy(card->driver, "mt6735-audio", sizeof(card->driver));
++	strscpy(card->shortname, "TB-7304X", sizeof(card->shortname));
++	strscpy(card->longname, "Lenovo TB-7304X MT6735 audio", sizeof(card->longname));
++	return snd_card_register(card);
++}
++
++static const struct of_device_id mt6735_audio_of_match[] = {
++	{ .compatible = "mediatek,mt6735-audio" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6735_audio_of_match);
++
++static struct platform_driver mt6735_audio_driver = {
++	.probe = mt6735_audio_probe,
++	.driver = {
++		.name = "mt6735-audio",
++		.of_match_table = mt6735_audio_of_match,
++	},
++};
++module_platform_driver(mt6735_audio_driver);
++
++MODULE_DESCRIPTION("MT6735 audio playback");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,11 @@
+#!/bin/sh
+# The USB port drops off the bus during suspend and the PC gives up on it while the tablet sleeps.
+# Disconnect cleanly before sleep and reconnect after wake so USB networking comes back.
+for udc in /sys/class/udc/*; do
+	[ -w "$udc/soft_connect" ] || continue
+	case "$1" in
+	pre) echo disconnect > "$udc/soft_connect" ;;
+	post) echo connect > "$udc/soft_connect" ;;
+	esac
+done
+exit 0

@@ -1,0 +1,5 @@
+md1-off.service
+charge-led.service
+tb7304x-wifi-unblock.service
+tb7304x-battery-charge.service
+tb7304x-battery-save.timer

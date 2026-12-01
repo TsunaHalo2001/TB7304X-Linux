@@ -1,0 +1,13 @@
+01-board.patch
+02-pinctrl.patch
+03-pmic.patch
+04-power.patch
+05-dcm.patch
+06-display.patch
+07-cpu.patch
+08-workarounds.patch
+09-wifi.patch
+10-gpu.patch
+11-audio.patch
+12-vdec.patch
+13-camera.patch

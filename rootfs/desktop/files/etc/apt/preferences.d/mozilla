@@ -1,0 +1,6 @@
+# Firefox ESR comes from Mozilla: Debian 12's build crashes whenever the JavaScript JIT is on
+# (baseline interpreter) on this tablet, Mozilla's runs it. Without the pin Debian's package
+# wins whenever both have the same version (153.7.0esr-1~deb12u1 sorts above 153.7.0esr~build1).
+Package: firefox-esr*
+Pin: origin packages.mozilla.org
+Pin-Priority: 1000

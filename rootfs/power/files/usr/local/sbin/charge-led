@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Indicator LED: on while USB is plugged in, off once the battery is full or USB is unplugged.
+
+The percentage only estimates from voltage and may stop short of 100, so the charger reporting full
+for FULL_HOLD also counts. Its report comes and goes with the load, hence the wait and the latch.
+"""
+import time
+
+LED = "/sys/class/leds/indicator/"
+CHARGER = "/sys/class/power_supply/sm5414-charger/"
+BATTERY = "/sys/class/power_supply/battery/"
+CHECK_PLUG = 2
+CHECK_BATTERY = 30
+FULL_HOLD = 600
+RECHARGE_BELOW = 85
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(value)
+
+
+class Charge:
+    def __init__(self):
+        self.full = False
+        self.full_since = None
+
+    def led_on(self, online, capacity, status, now):
+        if not online:
+            self.full = False
+            self.full_since = None
+            return False
+        if status != "Full":
+            self.full_since = None
+        elif self.full_since is None:
+            self.full_since = now
+        if capacity >= 100 or (self.full_since is not None and now - self.full_since >= FULL_HOLD):
+            self.full = True
+        elif capacity < RECHARGE_BELOW:
+            self.full = False
+        return not self.full
+
+
+def main():
+    write(LED + "trigger", "none")
+    charge = Charge()
+    online = None
+    battery_due = 0.0
+    while True:
+        try:
+            now = time.monotonic()
+            was_online, online = online, read(CHARGER + "online") == "1"
+            if online != was_online or now >= battery_due:
+                battery_due = now + CHECK_BATTERY
+                on = charge.led_on(online, int(read(BATTERY + "capacity")), read(CHARGER + "status"), now)
+                write(LED + "brightness", "1" if on else "0")
+            if was_online is not None and online != was_online:
+                # The charger's interrupt can't be relied on, so tell upower and the desktop
+                write(CHARGER + "uevent", "change")
+                write(BATTERY + "uevent", "change")
+        except OSError as err:
+            print(err, flush=True)
+        time.sleep(CHECK_PLUG)
+
+
+if __name__ == "__main__":
+    main()

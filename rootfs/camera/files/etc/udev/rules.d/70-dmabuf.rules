@@ -1,0 +1,4 @@
+# libcamera's software ISP allocates its buffers from udmabuf or the system dma-buf heap.
+# udmabuf defaults to group kvm, so without this only root could use the cameras.
+KERNEL=="udmabuf", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"

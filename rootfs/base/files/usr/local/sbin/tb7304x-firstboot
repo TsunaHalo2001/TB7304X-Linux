@@ -1,0 +1,14 @@
+#!/bin/sh
+# Runs once. Host keys are made here so that two tablets never share them. Each script in
+# /usr/local/lib/tb7304x/firstboot.d adds what its feature needs; a failing one is logged and
+# does not stop the others, and it runs again on the next boot.
+mkdir -p /var/lib/tb7304x
+ssh-keygen -A
+ok=1
+for s in /usr/local/lib/tb7304x/firstboot.d/*; do
+	[ -x "$s" ] || continue
+	"$s" || { echo "tb7304x-firstboot: $s failed" > /dev/kmsg; ok=0; }
+done
+[ $ok = 1 ] && touch /var/lib/tb7304x/firstboot-done
+sync
+exit 0

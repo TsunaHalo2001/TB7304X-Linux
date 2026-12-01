@@ -1,0 +1,1053 @@
+#!/usr/bin/python3
+"""TB Camera: a small GStreamer + libcamera camera app for the Lenovo TB-7304X (phosh).
+
+Photo mode: libcamerasrc (SoftISP, 1596x1200 BGRx) -> gtkwaylandsink. The compositor does the
+rotation (rotate-method) and scaling, so the preview costs no CPU beyond the debayer.
+A photo is the sink's last-sample (the full 1596x1200 frame on screen) through a one-shot
+appsrc ! videoflip ! jpegenc ! filesink pipeline, rotated upright, not mirrored.
+
+Video mode: libcamerasrc at 800x600, which libcamera makes by 2x2 binning the whole sensor
+(same field of view as a photo, a quarter of the debayer work), into a tee feeding the
+preview. Recording adds a branch to the running tee: rotated upright and encoded to H.264
+(openh264, 4 slices on 4 threads), with the microphone as AAC, into an MP4 in ~/Videos/Camera.
+Queues put conversion, rotation and encoding on separate threads: in one thread they reach
+only 22 fps. About 2.5 of the 4 cores at 30 fps. Stopping unlinks the branch and sends it EOS
+so the MP4 is finished, while the preview keeps running. The microphone's first 250 ms are
+dropped: it opens with a click that settles within about 120 ms. Its audio is boosted 12 dB
+and soft-limited, since the driver's 24 dB microphone gain left voices quiet.
+
+Playback: videos play inside the app with the hardware decoder (v4l2slh264dec, NV12 dma-bufs
+tagged by dmabuftag straight to gtkwaylandsink), audio through PipeWire.
+"""
+import os
+import shutil
+import sys
+import threading
+import time
+
+os.environ.setdefault("GST_PLUGIN_PATH", "/usr/local/lib/gstreamer-1.0")
+os.environ.setdefault("LIBCAMERA_LOG_LEVELS", "*:ERROR")
+
+import gi  # noqa: E402
+
+gi.require_version("Gst", "1.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Handy", "1")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gst, Gtk, Handy  # noqa: E402
+
+APP_ID = "org.tb7304x.Camera"
+WIDTH, HEIGHT = 1596, 1200  # SoftISP trims 2 px each side for the debayer border
+VIDEO_W, VIDEO_H = 800, 600  # half size: libcamera bins 2x2, whole field of view
+VIDEO_BITRATE = 3000000
+MIN_FREE_MB = 200
+MIC_SETTLE = 250 * 1000000  # ns of microphone audio dropped at the start
+# Recordings were quiet at the driver's 24 dB microphone gain (Sound Recorder's level, for
+# speaking close): +12 dB for voices at camera distance
+MIC_BOOST = 4.0
+
+
+def user_dir(kind, fallback, sub):
+    return os.path.join(GLib.get_user_special_dir(kind) or os.path.expanduser(fallback), sub)
+
+
+PHOTO_DIR = user_dir(GLib.UserDirectory.DIRECTORY_PICTURES, "~/Pictures", "Camera")
+VIDEO_DIR = user_dir(GLib.UserDirectory.DIRECTORY_VIDEOS, "~/Videos", "Camera")
+
+# libcamera Rotation = counter-clockwise correction that makes the image upright.
+UPRIGHT = {0: "none", 90: "counterclockwise", 180: "rotate-180", 270: "clockwise"}
+# Front preview is also mirrored, like a mirror (rotation then horizontal flip).
+MIRRORED = {0: "horizontal-flip", 90: "upper-right-diagonal", 180: "vertical-flip",
+            270: "upper-left-diagonal"}
+# videoflip names -> GstVideoOrientationMethod nicks, used by the sink's rotate-method and by
+# videoflip video-direction (videoflip's deprecated "method" is ignored in GStreamer 1.22).
+SINK_NICK = {"none": "identity", "clockwise": "90r", "rotate-180": "180",
+             "counterclockwise": "90l", "horizontal-flip": "horiz", "vertical-flip": "vert",
+             "upper-left-diagonal": "ul-lr", "upper-right-diagonal": "ur-ll"}
+
+CSS = b"""
+.shutter { min-width: 76px; min-height: 76px; border-radius: 50%; padding: 0;
+           background: #f2f2f2; border: 5px solid rgba(255,255,255,0.45);
+           box-shadow: 0 0 0 3px #f2f2f2 inset; }
+.shutter:active { background: #bdbdbd; }
+.shutter.video { background: #e53935; box-shadow: 0 0 0 3px #e53935 inset; }
+.shutter.video:active { background: #b71c1c; }
+.shutter.recording { background: #e53935; border-radius: 12px; min-width: 52px;
+                     min-height: 52px; box-shadow: none; border: 12px solid #f2f2f2; }
+.round { min-width: 52px; min-height: 52px; border-radius: 50%; padding: 0;
+         background: rgba(255,255,255,0.14); color: white; border: none; }
+.thumb { min-width: 52px; min-height: 52px; border-radius: 8px; padding: 0;
+         background: rgba(255,255,255,0.10); border: 2px solid rgba(255,255,255,0.6); }
+.bar { background: black; }
+.mode { background: none; border: none; box-shadow: none; color: rgba(255,255,255,0.6);
+        font-weight: bold; padding: 4px 14px; }
+.mode:checked { color: #ffd54f; }
+.preview { background: black; }
+.flash { background: white; }
+.toast { background: rgba(0,0,0,0.7); color: white; border-radius: 16px; padding: 6px 14px; }
+.rectime { background: rgba(0,0,0,0.6); color: white; border-radius: 16px; padding: 4px 14px;
+           font-weight: bold; }
+.viewer { background: black; }
+"""
+
+
+def list_cameras():
+    mon = Gst.DeviceMonitor()
+    mon.add_filter("Video/Source", None)
+    mon.start()
+    cams = []
+    for dev in mon.get_devices():
+        props = dev.get_properties()
+        if not props or props.get_string("api.libcamera.PipelineHandler") is None:
+            continue
+        ok, rot = props.get_int("api.libcamera.Rotation")
+        cams.append({
+            "name": dev.get_display_name(),
+            "location": props.get_string("api.libcamera.Location") or "External",
+            "rotation": rot if ok else 0,
+            "model": props.get_string("api.libcamera.Model") or "",
+        })
+    mon.stop()
+    order = {"Back": 0, "Front": 1}
+    cams.sort(key=lambda c: order.get(c["location"], 2))
+    return cams
+
+
+def save_jpeg(sample, method, path):
+    """Encode one BGRx sample to an upright JPEG (runs in a worker thread)."""
+    pipe = Gst.parse_launch(
+        "appsrc name=src num-buffers=1 format=time ! videoconvert ! "
+        f"videoflip video-direction={SINK_NICK[method]} ! videoconvert ! "
+        "jpegenc quality=92 ! "
+        f"filesink location=\"{path}.part\"")
+    src = pipe.get_by_name("src")
+    src.set_property("caps", sample.get_caps())
+    pipe.set_state(Gst.State.PLAYING)
+    buf = sample.get_buffer().copy_deep()
+    buf.pts = 0
+    src.emit("push-buffer", buf)
+    src.emit("end-of-stream")
+    msg = pipe.get_bus().timed_pop_filtered(10 * Gst.SECOND,
+                                            Gst.MessageType.EOS | Gst.MessageType.ERROR)
+    pipe.set_state(Gst.State.NULL)
+    if msg is None or msg.type == Gst.MessageType.ERROR:
+        err = msg.parse_error()[0].message if msg else "timeout"
+        try:
+            os.unlink(path + ".part")
+        except OSError:
+            pass
+        return err
+    os.rename(path + ".part", path)
+    return None
+
+
+def video_poster(path):
+    """First frame of a recorded MP4 as a pixbuf, or None."""
+    try:
+        pipe = Gst.parse_launch(
+            f"filesrc location=\"{path}\" ! qtdemux ! h264parse ! avdec_h264 ! "
+            "videoconvert ! gdkpixbufsink name=sink")
+    except GLib.Error:
+        return None
+    pipe.set_state(Gst.State.PAUSED)
+    pipe.get_state(5 * Gst.SECOND)
+    pb = pipe.get_by_name("sink").get_property("last-pixbuf")
+    pipe.set_state(Gst.State.NULL)
+    return pb
+
+
+def is_video(path):
+    return path.lower().endswith(".mp4")
+
+
+def unique_path(folder, prefix, ext):
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(folder, f"{prefix}_{stamp}{ext}")
+    n = 1
+    while os.path.exists(path):
+        path = os.path.join(folder, f"{prefix}_{stamp}_{n}{ext}")
+        n += 1
+    return path
+
+
+class CameraWindow(Handy.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Camera")
+        self.set_default_size(600, 1000)
+        self.cams = list_cameras()
+        self.cam_idx = 0
+        self.mode = "photo"
+        self.pipeline = None
+        self.sink = None
+        self.busy = False
+        self.recording = False  # a recording pipeline is running (or finishing)
+        self.rec_path = None
+        self.rec_started = 0
+        self.rec_timer = 0
+        self.eos_timeout = 0
+        self.close_after_recording = False
+        self.rec_bin = None
+        self.rec_tpad = None
+        self.player = None
+        self.has_audio = Gst.ElementFactory.find("pipewiresrc") is not None
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.add(self.stack)
+
+        # ---- camera page
+        cam_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        cam_page.get_style_context().add_class("preview")
+        self.cam_page = cam_page
+        self.overlay = Gtk.Overlay()
+        self.overlay.get_style_context().add_class("preview")
+        self.overlay.set_vexpand(True)
+        self.preview_slot = Gtk.Box()
+        self.preview_slot.get_style_context().add_class("preview")
+        self.overlay.add(self.preview_slot)
+
+        self.flash = Gtk.EventBox()
+        self.flash.get_style_context().add_class("flash")
+        self.flash.set_no_show_all(True)
+        self.overlay.add_overlay(self.flash)
+
+        self.toast = Gtk.Label()
+        self.toast.get_style_context().add_class("toast")
+        self.toast.set_halign(Gtk.Align.CENTER)
+        self.toast.set_valign(Gtk.Align.END)
+        self.toast.set_margin_bottom(16)
+        self.toast.set_no_show_all(True)
+        self.overlay.add_overlay(self.toast)
+
+        self.rec_label = Gtk.Label()
+        self.rec_label.get_style_context().add_class("rectime")
+        self.rec_label.set_halign(Gtk.Align.CENTER)
+        self.rec_label.set_valign(Gtk.Align.START)
+        self.rec_label.set_margin_top(16)
+        self.rec_label.set_no_show_all(True)
+        self.overlay.add_overlay(self.rec_label)
+
+        self.status = Gtk.Label()
+        self.status.set_line_wrap(True)
+        self.status.set_justify(Gtk.Justification.CENTER)
+        self.status.set_halign(Gtk.Align.CENTER)
+        self.status.set_valign(Gtk.Align.CENTER)
+        self.status.set_no_show_all(True)
+        self.overlay.add_overlay(self.status)
+        cam_page.pack_start(self.overlay, True, True, 0)
+
+        # mode switch above the buttons
+        modes = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, spacing=8)
+        self.modes = modes
+        modes.get_style_context().add_class("bar")
+        self.photo_btn = Gtk.RadioButton.new_with_label(None, "PHOTO")
+        self.video_btn = Gtk.RadioButton.new_with_label_from_widget(self.photo_btn, "VIDEO")
+        for b in (self.photo_btn, self.video_btn):
+            b.set_mode(False)  # draw as a button, no radio indicator
+            b.get_style_context().add_class("mode")
+            modes.pack_start(b, False, False, 0)
+        self.video_btn.connect("toggled", self.on_mode_toggled)
+        # Controls: under the preview in portrait, a column on the right in landscape
+        controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        controls.get_style_context().add_class("bar")
+        # Never let the button cells' expand flags spread to the controls: the preview
+        # gets all the spare room.
+        controls.set_hexpand(False)
+        controls.set_vexpand(False)
+        self.controls = controls
+        controls.pack_start(modes, False, False, 6)
+        cam_page.pack_start(controls, False, False, 0)
+
+        bar = Gtk.Box(spacing=0)
+        bar.get_style_context().add_class("bar")
+        self.bar = bar
+        self.bar_cells = []
+        self.thumb_img = Gtk.Image()
+        self.thumb_btn = Gtk.Button()
+        self.thumb_btn.add(self.thumb_img)
+        self.thumb_btn.get_style_context().add_class("thumb")
+        self.thumb_btn.set_valign(Gtk.Align.CENTER)
+        self.thumb_btn.connect("clicked", lambda *_: self.open_viewer())
+        self.shutter = Gtk.Button()
+        self.shutter.get_style_context().add_class("shutter")
+        self.shutter.set_valign(Gtk.Align.CENTER)
+        self.shutter.connect("clicked", lambda *_: self.shutter_pressed())
+        self.switch_btn = Gtk.Button.new_from_icon_name("camera-switch-symbolic",
+                                                        Gtk.IconSize.LARGE_TOOLBAR)
+        if not Gtk.IconTheme.get_default().has_icon("camera-switch-symbolic"):
+            self.switch_btn.set_image(Gtk.Image.new_from_icon_name(
+                "object-rotate-right-symbolic", Gtk.IconSize.LARGE_TOOLBAR))
+        self.switch_btn.get_style_context().add_class("round")
+        self.switch_btn.set_valign(Gtk.Align.CENTER)
+        self.switch_btn.connect("clicked", lambda *_: self.switch_camera())
+        for w in (self.thumb_btn, self.shutter, self.switch_btn):
+            cell = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            cell.pack_start(w, False, False, 0)
+            bar.pack_start(cell, True, True, 0)
+            self.bar_cells.append(cell)
+        controls.pack_start(bar, True, True, 0)
+        self.stack.add_named(cam_page, "camera")
+        self.landscape = None
+        self.win_size = None
+        self.set_layout(False)
+        self.connect("size-allocate", self.on_size)
+
+        # ---- viewer page
+        self.viewer_files = []
+        self.viewer_pos = 0
+        vpage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        vpage.get_style_context().add_class("viewer")
+        vbar = Gtk.HeaderBar(show_close_button=False)
+        back = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON)
+        back.connect("clicked", lambda *_: self.close_viewer())
+        vbar.pack_start(back)
+        delete = Gtk.Button.new_from_icon_name("user-trash-symbolic", Gtk.IconSize.BUTTON)
+        delete.connect("clicked", lambda *_: self.delete_current())
+        vbar.pack_end(delete)
+        self.play_btn = Gtk.Button.new_from_icon_name("media-playback-start-symbolic",
+                                                      Gtk.IconSize.BUTTON)
+        self.play_btn.connect("clicked", lambda *_: self.play_current())
+        self.play_btn.set_no_show_all(True)
+        vbar.pack_end(self.play_btn)
+        self.viewer_title = vbar
+        vpage.pack_start(vbar, False, False, 0)
+        self.viewer_area = Gtk.DrawingArea(vexpand=True)
+        self.viewer_area.connect("draw", self.draw_viewer)
+        self.viewer_pixbuf = None
+        swipe_box = Gtk.EventBox()
+        swipe_box.add(self.viewer_area)
+        self.swipe = Gtk.GestureSwipe.new(swipe_box)
+        self.swipe.connect("swipe", self.on_swipe)
+        vpage.pack_start(swipe_box, True, True, 0)
+        self.stack.add_named(vpage, "viewer")
+
+        # ---- player page (hardware-decoded playback inside the app)
+        ppage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        ppage.get_style_context().add_class("viewer")
+        pbar = Gtk.HeaderBar(show_close_button=False)
+        pback = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON)
+        pback.connect("clicked", lambda *_: self.stop_player())
+        pbar.pack_start(pback)
+        self.pause_btn = Gtk.Button.new_from_icon_name("media-playback-pause-symbolic",
+                                                       Gtk.IconSize.BUTTON)
+        self.pause_btn.connect("clicked", lambda *_: self.toggle_pause())
+        pbar.pack_end(self.pause_btn)
+        self.player_title = pbar
+        ppage.pack_start(pbar, False, False, 0)
+        self.player_slot = Gtk.Box(vexpand=True)
+        self.player_slot.get_style_context().add_class("preview")
+        ppage.pack_start(self.player_slot, True, True, 0)
+        self.stack.add_named(ppage, "player")
+
+        self.connect("delete-event", self.on_delete)
+        self.connect("destroy", lambda *_: (self.stop_player(), self.stop()))
+        self.connect("key-press-event", self.on_key)
+        self.update_controls()
+        self.update_thumb()
+        # Scripted control: SIGUSR1 = shutter (photo, or start/stop recording),
+        # SIGUSR2 = switch camera, SIGHUP = switch between photo and video mode
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 10,
+                             lambda: self.shutter_pressed() or True)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 12,
+                             lambda: self.switch_camera() or True)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 1,
+                             lambda: self.toggle_mode() or True)
+        self.display_rot = 0  # screen rotation (degrees counter-clockwise) from Phosh
+        self.relayout_src = 0
+        self.relayout_pending = False
+        self.rot_query = 0
+        self.landscape_rot = 270  # landscape side last reported by Phosh
+        self.session_bus = None
+        self.watch_display()
+        GLib.idle_add(self.start)
+
+    # ---------------- layout and orientation
+    def set_layout(self, landscape):
+        if landscape == self.landscape:
+            return
+        self.landscape = landscape
+        h, v = Gtk.Orientation.HORIZONTAL, Gtk.Orientation.VERTICAL
+        self.cam_page.set_orientation(h if landscape else v)
+        self.bar.set_orientation(v if landscape else h)
+        self.modes.set_orientation(v if landscape else h)
+        self.bar.set_size_request(120, -1) if landscape else self.bar.set_size_request(-1, 110)
+        # cells spread along the bar only
+        for cell in self.bar_cells:
+            cell.set_hexpand(not landscape)
+            cell.set_vexpand(landscape)
+        self.overlay.set_hexpand(True)
+        self.overlay.set_vexpand(True)
+        self.controls.set_hexpand(False)
+        self.controls.set_vexpand(False)
+
+    def on_size(self, _w, alloc):
+        landscape = alloc.width > alloc.height
+        if landscape != self.landscape:
+            # not from inside size-allocate
+            GLib.idle_add(lambda: self.set_layout(landscape) or False)
+        size = (alloc.width, alloc.height)
+        if size != self.win_size:
+            first = self.win_size is None
+            self.win_size = size
+            if not first:
+                self.schedule_relayout()
+
+    def schedule_relayout(self):
+        """The screen turned (or the window changed size): once things settle, restart the
+        preview with a fresh sink for the new layout and rotation. gtkwaylandsink 1.22 cannot
+        follow a resize or rotate-method change of a running stream: it loses the compositor's
+        frame callback and the preview freezes for good."""
+        if self.relayout_src:
+            GLib.source_remove(self.relayout_src)
+        self.relayout_src = GLib.timeout_add(150, self.do_relayout)
+
+    def do_relayout(self):
+        """Phosh answers the rotation query 1-1.5 s late after a turn, so don't wait for it:
+        guess from the window shape (portrait = 0, landscape = the side seen last), restart
+        now, and restart again only if Phosh's answer differs."""
+        self.relayout_src = 0
+        if self.win_size:
+            w, h = self.win_size
+            if (w > h) != (self.display_rot in (90, 270)):
+                self.display_rot = self.landscape_rot if w > h else 0
+        self.relayout_now()
+        if self.session_bus:
+            guess = self.display_rot
+
+            def answered():
+                if self.display_rot != guess:
+                    self.relayout_now()
+            self.read_display_rotation_async(answered)
+        return False
+
+    def relayout_now(self):
+        if self.relayout_src:
+            return  # another change came in meanwhile, its relayout follows
+        if self.recording or self.busy:
+            self.relayout_pending = True  # redone when the recording or photo is finished
+            return False
+        self.relayout_pending = False
+        if self.pipeline:
+            self.restart()
+        return False
+
+    def relayout_if_pending(self):
+        if self.relayout_pending:
+            self.schedule_relayout()
+
+    def watch_display(self):
+        """Follow the screen rotation through Phosh's org.gnome.Mutter.DisplayConfig."""
+        try:
+            self.session_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self.session_bus.signal_subscribe(
+                "org.gnome.Mutter.DisplayConfig", "org.gnome.Mutter.DisplayConfig",
+                "MonitorsChanged", "/org/gnome/Mutter/DisplayConfig", None,
+                Gio.DBusSignalFlags.NONE, lambda *_: self.schedule_relayout())
+        except GLib.Error:
+            self.session_bus = None
+            return
+        self.read_display_rotation()
+
+    def read_display_rotation(self):
+        """Blocking read, only at startup (Phosh is idle then)."""
+        try:
+            state = self.session_bus.call_sync(
+                "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig", "GetCurrentState", None, None,
+                Gio.DBusCallFlags.NONE, 3000, None).unpack()
+        except GLib.Error:
+            return
+        self.apply_display_state(state)
+
+    def read_display_rotation_async(self, done):
+        """Right after a rotation Phosh can take a second or more to answer: never block on
+        it, and only act on the newest answer."""
+        self.rot_query += 1
+        query = self.rot_query
+
+        def reply(bus, res):
+            try:
+                state = bus.call_finish(res).unpack()
+            except GLib.Error:
+                state = None
+            if query != self.rot_query:
+                return
+            if state is not None:
+                self.apply_display_state(state)
+            done()
+
+        self.session_bus.call(
+            "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig", "GetCurrentState", None, None,
+            Gio.DBusCallFlags.NONE, 5000, None, reply)
+
+    def apply_display_state(self, state):
+        # logical monitors: (x, y, scale, transform, primary, monitors, properties);
+        # transform 1-3 = 90/180/270 counter-clockwise, 4-7 the same flipped
+        # With the screen off there are no logical monitors: keep the last known rotation.
+        rot = None
+        for lm in state[2]:
+            if lm[4] or rot is None:
+                rot = (lm[3] & 3) * 90
+        if rot is not None:
+            self.display_rot = rot
+            if rot in (90, 270):
+                self.landscape_rot = rot
+
+    def view_angle(self):
+        """Counter-clockwise rotation that makes the camera image upright on screen and in
+        saved files: the camera's mounting rotation minus the screen's rotation (the camera
+        and the panel turn together, only the compositor's rotation of the window counts)."""
+        cam = self.cams[self.cam_idx]
+        # A front camera faces the other way: turning the tablet turns its image the
+        # opposite way, so the screen rotation adds instead of subtracting.
+        if cam["location"] == "Front":
+            return (cam["rotation"] + self.display_rot) % 360
+        return (cam["rotation"] - self.display_rot) % 360
+
+    def preview_method(self):
+        angle = self.view_angle()
+        front = self.cams[self.cam_idx]["location"] == "Front"
+        return MIRRORED[angle] if front else UPRIGHT[angle]
+
+    # ---------------- pipeline
+    def describe(self):
+        cam = self.cams[self.cam_idx]
+        preview = self.preview_method()
+        w, h = (WIDTH, HEIGHT) if self.mode == "photo" else (VIDEO_W, VIDEO_H)
+        src = (f"libcamerasrc name=src camera-name=\"{cam['name']}\" ! "
+               f"video/x-raw,format=BGRx,width={w},height={h} ! ")
+        if self.mode == "video":
+            src += "tee name=t ! "  # recordings attach to it
+        return src + ("queue max-size-buffers=1 leaky=downstream ! "
+                      f"gtkwaylandsink name=sink sync=false rotate-method={SINK_NICK[preview]}")
+
+    def start(self):
+        if not self.cams:
+            self.show_status("No camera found.\nIs libcamera installed and /dev/udmabuf "
+                             "accessible?")
+            return False
+        try:
+            self.pipeline = Gst.parse_launch(self.describe())
+        except GLib.Error as e:
+            self.show_status(f"Cannot build pipeline:\n{e.message}")
+            return False
+        self.sink = self.pipeline.get_by_name("sink")
+        widget = self.sink.get_property("widget")
+        widget.set_hexpand(True)
+        widget.set_vexpand(True)
+        for child in self.preview_slot.get_children():
+            self.preview_slot.remove(child)
+        self.preview_slot.pack_start(widget, True, True, 0)
+        widget.show()
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self.on_error)
+        self.status.hide()
+        self.play_when_sized(self.pipeline, widget, lambda: self.pipeline)
+        return False
+
+    def play_when_sized(self, pipe, widget, current):
+        """Set pipe PLAYING once its video widget has a real size. Before GTK's first layout
+        the widget is 1x1 (for as long as the screen is off), gtkwaylandsink scales the video
+        to 0 pixels and the compositor disconnects the app over the invalid viewport."""
+        def go():
+            if current() is pipe:
+                pipe.set_state(Gst.State.PLAYING)
+            return False
+
+        def on_alloc(w, alloc):
+            if alloc.width > 1 and alloc.height > 1:
+                w.disconnect(handler[0])
+                GLib.idle_add(go)
+        handler = [widget.connect("size-allocate", on_alloc)]
+
+    def stop(self):
+        if self.pipeline:
+            self.pipeline.get_bus().remove_signal_watch()
+            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline = None
+            self.sink = None
+
+    def restart(self):
+        self.stop()
+        GLib.idle_add(self.start)
+
+    def on_error(self, _bus, msg):
+        err, dbg = msg.parse_error()
+        print(f"tb-camera: {err.message}\n{dbg}", file=sys.stderr)
+        self.stop()
+        if self.recording:
+            self.rec_bin = self.rec_tpad = None  # went down with the pipeline
+            self.finish_recording(ok=False)
+        self.show_status(f"Camera error:\n{err.message}\n\nTap to retry")
+
+    def show_status(self, text):
+        self.status.set_text(text)
+        self.status.show()
+
+    def switch_camera(self):
+        if len(self.cams) < 2 or self.busy or self.recording:
+            return
+        self.cam_idx = (self.cam_idx + 1) % len(self.cams)
+        self.restart()
+
+    def on_mode_toggled(self, btn):
+        mode = "video" if btn.get_active() else "photo"
+        if mode == self.mode:
+            return
+        self.mode = mode
+        self.update_controls()
+        if self.stack.get_visible_child_name() == "camera":
+            self.restart()
+
+    def toggle_mode(self):
+        if self.recording or self.busy:
+            return
+        target = self.photo_btn if self.mode == "video" else self.video_btn
+        target.set_active(True)
+
+    def update_controls(self):
+        ctx = self.shutter.get_style_context()
+        for cls in ("video", "recording"):
+            ctx.remove_class(cls)
+        if self.recording:
+            ctx.add_class("recording")
+        elif self.mode == "video":
+            ctx.add_class("video")
+        idle = not self.recording
+        self.switch_btn.set_sensitive(idle and len(self.cams) > 1)
+        self.thumb_btn.set_sensitive(idle)
+        self.photo_btn.set_sensitive(idle)
+        self.video_btn.set_sensitive(idle)
+
+    def on_key(self, _w, ev):
+        if ev.keyval in (Gdk.KEY_space, Gdk.KEY_Return, Gdk.KEY_AudioRaiseVolume,
+                         Gdk.KEY_AudioLowerVolume) and self.stack.get_visible_child_name() == "camera":
+            self.shutter_pressed()
+            return True
+        return False
+
+    def on_delete(self, *_):
+        # Closing while recording: finish the file first, then close
+        if self.recording and self.pipeline:
+            self.close_after_recording = True
+            self.stop_recording()
+            return True
+        return False
+
+    def shutter_pressed(self):
+        if self.status.get_visible() and self.pipeline is None:
+            self.start()
+            return
+        if self.mode == "photo":
+            self.take_photo()
+        elif self.recording:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    # ---------------- photo
+    def take_photo(self):
+        if not self.sink or self.busy:
+            return
+        sample = self.sink.get_property("last-sample")
+        if sample is None:
+            self.show_toast("No frame yet")
+            return
+        method = UPRIGHT[self.view_angle()]  # upright the way the tablet is held
+        os.makedirs(PHOTO_DIR, exist_ok=True)
+        path = unique_path(PHOTO_DIR, "IMG", ".jpg")
+        self.busy = True
+        self.shutter.set_sensitive(False)
+        self.flash.show()
+        GLib.timeout_add(90, lambda: self.flash.hide() or False)
+
+        def work():
+            err = save_jpeg(sample, method, path)
+            GLib.idle_add(self.photo_done, path, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def photo_done(self, path, err):
+        self.busy = False
+        self.relayout_if_pending()
+        self.shutter.set_sensitive(True)
+        if err:
+            self.show_toast(f"Save failed: {err}")
+        else:
+            self.update_thumb(path)
+        return False
+
+    # ---------------- video
+    def recording_bin(self):
+        # Orientation fixed for the whole recording: the way the tablet is held at the start
+        rot = self.view_angle()
+        desc = ("queue max-size-buffers=30 max-size-bytes=0 max-size-time=0 ! "
+                "videoconvert ! video/x-raw,format=I420 ! queue max-size-buffers=4 ! "
+                f"videoflip video-direction={SINK_NICK[UPRIGHT[rot]]} ! "
+                "queue max-size-buffers=4 ! "
+                f"openh264enc complexity=low bitrate={VIDEO_BITRATE} gop-size=60 "
+                "multi-thread=4 slice-mode=n-slices num-slices=4 ! "
+                "h264parse ! queue ! mp4mux name=mux ! "
+                f"filesink name=fsink location=\"{self.rec_path}.part\" ")
+        if self.has_audio:
+            # Boost in float (no clipping there), then a soft limiter keeps taps and
+            # shouts just under full scale before the encoder
+            desc += ("pipewiresrc name=asrc do-timestamp=true ! audioconvert ! audioresample ! "
+                     "audio/x-raw,rate=48000,channels=1,format=F32LE ! "
+                     f"volume volume={MIC_BOOST} ! "
+                     "audiodynamic mode=compressor characteristics=soft-knee "
+                     "threshold=0.6 ratio=0.1 ! audioconvert ! "
+                     "queue ! avenc_aac bitrate=96000 ! aacparse ! queue ! mux. ")
+        # The unlinked first queue becomes the bin's "sink" ghost pad
+        return Gst.parse_bin_from_description(desc, True)
+
+    def start_recording(self):
+        if self.busy or not self.pipeline or self.recording:
+            return
+        tee = self.pipeline.get_by_name("t")
+        if tee is None or self.pipeline.get_clock() is None:
+            return  # not video mode, or the camera hasn't started yet
+        os.makedirs(VIDEO_DIR, exist_ok=True)
+        free_mb = shutil.disk_usage(VIDEO_DIR).free // 2**20
+        if free_mb < MIN_FREE_MB:
+            self.show_toast(f"Only {free_mb} MB free")
+            return
+        self.rec_path = unique_path(VIDEO_DIR, "VID", ".mp4")
+        try:
+            rbin = self.recording_bin()
+        except GLib.Error as e:
+            self.show_toast(f"Cannot record: {e.message}")
+            return
+        rbin.get_by_name("fsink").get_static_pad("sink").add_probe(
+            Gst.PadProbeType.EVENT_DOWNSTREAM, self.on_rec_event)
+        # Shift both streams so the file starts at 0, not at the preview's running time
+        rt = self.pipeline.get_clock().get_time() - self.pipeline.get_base_time()
+        asrc = rbin.get_by_name("asrc")
+        if asrc:
+            apad = asrc.get_static_pad("src")
+            apad.set_offset(-rt)
+            first = []
+
+            def settle(_pad, info):
+                # The microphone opens with a click; drop its first MIC_SETTLE
+                pts = info.get_buffer().pts
+                if not first:
+                    first.append(pts)
+                return (Gst.PadProbeReturn.DROP if pts - first[0] < MIC_SETTLE
+                        else Gst.PadProbeReturn.REMOVE)
+            apad.add_probe(Gst.PadProbeType.BUFFER, settle)
+        self.pipeline.add(rbin)
+        rbin.sync_state_with_parent()
+        tpad = tee.request_pad_simple("src_%u")
+        tpad.set_offset(-rt)
+        if tpad.link(rbin.get_static_pad("sink")) != Gst.PadLinkReturn.OK:
+            tee.release_request_pad(tpad)
+            rbin.set_state(Gst.State.NULL)
+            self.pipeline.remove(rbin)
+            self.show_toast("Cannot record")
+            return
+        self.rec_bin, self.rec_tpad = rbin, tpad
+        self.recording = True
+        self.close_after_recording = False
+        self.update_controls()
+        self.rec_started = time.monotonic()
+        self.rec_label.set_text("● 0:00")
+        self.rec_label.show()
+        self.rec_timer = GLib.timeout_add(500, self.tick)
+
+    def tick(self):
+        s = int(time.monotonic() - self.rec_started)
+        self.rec_label.set_text(f"● {s // 60}:{s % 60:02}")
+        return True
+
+    def stop_recording(self):
+        if not self.recording or not self.rec_tpad or self.eos_timeout:
+            return
+        self.shutter.set_sensitive(False)
+        self.rec_label.set_text("Saving…")
+        if self.rec_timer:
+            GLib.source_remove(self.rec_timer)
+            self.rec_timer = 0
+        self.eos_timeout = GLib.timeout_add_seconds(10, self.eos_timed_out)
+        # Unlink from the tee between buffers, then EOS lets mp4mux write its index
+        self.rec_tpad.add_probe(Gst.PadProbeType.IDLE, self.detach_recording)
+
+    def detach_recording(self, tpad, _info):
+        rbin = self.rec_bin
+        ghost = rbin.get_static_pad("sink")
+        tpad.unlink(ghost)
+        tpad.get_parent_element().release_request_pad(tpad)
+        ghost.send_event(Gst.Event.new_eos())
+        asrc = rbin.get_by_name("asrc")
+        if asrc:
+            asrc.send_event(Gst.Event.new_eos())
+        return Gst.PadProbeReturn.REMOVE
+
+    def on_rec_event(self, _pad, info):
+        if info.get_event().type == Gst.EventType.EOS:
+            GLib.idle_add(self.recording_written)
+        return Gst.PadProbeReturn.OK
+
+    def remove_recording_bin(self):
+        rbin, self.rec_bin, self.rec_tpad = self.rec_bin, None, None
+        if rbin and self.pipeline:
+            rbin.set_state(Gst.State.NULL)
+            self.pipeline.remove(rbin)
+
+    def recording_written(self):
+        if self.recording:
+            self.remove_recording_bin()
+            self.finish_recording(ok=True)
+        return False
+
+    def eos_timed_out(self):
+        self.eos_timeout = 0
+        if self.recording:
+            self.remove_recording_bin()
+            self.finish_recording(ok=False)
+        return False
+
+    def finish_recording(self, ok):
+        if self.eos_timeout:
+            GLib.source_remove(self.eos_timeout)
+            self.eos_timeout = 0
+        if self.rec_timer:
+            GLib.source_remove(self.rec_timer)
+            self.rec_timer = 0
+        self.recording = False
+        self.relayout_if_pending()
+        self.rec_label.hide()
+        self.shutter.set_sensitive(True)
+        self.update_controls()
+        part = self.rec_path + ".part"
+        if ok and os.path.exists(part):
+            os.rename(part, self.rec_path)
+            self.update_thumb(self.rec_path)
+            self.show_toast("Video saved")
+        else:
+            try:
+                os.unlink(part)
+            except OSError:
+                pass
+            self.show_toast("Recording failed")
+        if self.close_after_recording:
+            GLib.idle_add(self.destroy)
+
+    def show_toast(self, text):
+        self.toast.set_text(text)
+        self.toast.show()
+        GLib.timeout_add_seconds(2, lambda: self.toast.hide() or False)
+
+    # ---------------- gallery
+    def media(self):
+        files = []
+        for folder, ext in ((PHOTO_DIR, ".jpg"), (VIDEO_DIR, ".mp4")):
+            try:
+                files += [os.path.join(folder, f) for f in os.listdir(folder)
+                          if f.lower().endswith(ext)]
+            except OSError:
+                pass
+        return sorted(files, key=os.path.getmtime, reverse=True)
+
+    def update_thumb(self, path=None):
+        if path is None:
+            m = self.media()
+            path = m[0] if m else None
+        if path is None:
+            self.thumb_img.set_from_icon_name("image-x-generic-symbolic",
+                                              Gtk.IconSize.LARGE_TOOLBAR)
+            return
+        try:
+            if is_video(path):
+                pb = video_poster(path)
+                if pb:
+                    s = 48 / max(pb.get_width(), pb.get_height())
+                    pb = pb.scale_simple(max(1, int(pb.get_width() * s)),
+                                         max(1, int(pb.get_height() * s)),
+                                         GdkPixbuf.InterpType.BILINEAR)
+            else:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 48, 48, True)
+            if pb:
+                self.thumb_img.set_from_pixbuf(pb)
+        except GLib.Error:
+            pass
+
+    # ---------------- viewer
+    def open_viewer(self):
+        if self.recording:
+            return
+        self.viewer_files = self.media()
+        if not self.viewer_files:
+            self.show_toast("No photos or videos yet")
+            return
+        self.viewer_pos = 0
+        self.stop()  # free the CPU while browsing
+        self.load_viewer()
+        self.stack.set_visible_child_name("viewer")
+
+    def close_viewer(self):
+        self.viewer_pixbuf = None
+        self.stack.set_visible_child_name("camera")
+        self.update_thumb()
+        GLib.idle_add(self.start)
+
+    def load_viewer(self):
+        path = self.viewer_files[self.viewer_pos]
+        video = is_video(path)
+        try:
+            self.viewer_pixbuf = video_poster(path) if video else \
+                GdkPixbuf.Pixbuf.new_from_file(path)
+        except GLib.Error:
+            self.viewer_pixbuf = None
+        self.play_btn.set_visible(video)
+        self.viewer_title.set_title(os.path.basename(path))
+        self.viewer_title.set_subtitle(f"{self.viewer_pos + 1} / {len(self.viewer_files)}")
+        self.viewer_area.queue_draw()
+
+    def draw_viewer(self, area, cr):
+        w, h = area.get_allocated_width(), area.get_allocated_height()
+        cr.set_source_rgb(0, 0, 0)
+        cr.paint()
+        pb = self.viewer_pixbuf
+        if pb:
+            s = min(w / pb.get_width(), h / pb.get_height())
+            cr.save()
+            cr.translate((w - pb.get_width() * s) / 2, (h - pb.get_height() * s) / 2)
+            cr.scale(s, s)
+            Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+            cr.paint()
+            cr.restore()
+        if self.viewer_files and is_video(self.viewer_files[self.viewer_pos]):
+            # play symbol in the middle; the header's play button starts playback
+            r = min(w, h) / 10
+            cr.set_source_rgba(0, 0, 0, 0.5)
+            cr.arc(w / 2, h / 2, r * 1.3, 0, 6.2832)
+            cr.fill()
+            cr.set_source_rgba(1, 1, 1, 0.9)
+            cr.move_to(w / 2 - r * 0.45, h / 2 - r * 0.7)
+            cr.line_to(w / 2 + r * 0.75, h / 2)
+            cr.line_to(w / 2 - r * 0.45, h / 2 + r * 0.7)
+            cr.close_path()
+            cr.fill()
+
+    def play_current(self):
+        if not self.viewer_files:
+            return
+        path = self.viewer_files[self.viewer_pos]
+        if not is_video(path):
+            return
+        hw = Gst.ElementFactory.find("v4l2slh264dec") and Gst.ElementFactory.find("dmabuftag")
+        vchain = ("v4l2slh264dec ! dmabuftag" if hw else "avdec_h264 ! videoconvert")
+        try:
+            self.player = Gst.parse_launch(
+                f"filesrc location=\"{path}\" ! qtdemux name=d "
+                f"d.video_0 ! queue ! h264parse ! {vchain} ! "
+                "queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 ! "
+                "gtkwaylandsink name=psink")
+        except GLib.Error as e:
+            self.show_toast(f"Cannot play: {e.message}")
+            return
+        # Audio is linked only if the file has it, so a silent file still prerolls
+        self.player.get_by_name("d").connect("pad-added", self.player_pad_added)
+        widget = self.player.get_by_name("psink").get_property("widget")
+        widget.set_hexpand(True)
+        widget.set_vexpand(True)
+        for child in self.player_slot.get_children():
+            self.player_slot.remove(child)
+        self.player_slot.pack_start(widget, True, True, 0)
+        widget.show()
+        bus = self.player.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::eos", lambda *_: self.stop_player())
+        bus.connect("message::error", self.on_player_error)
+        self.player_title.set_title(os.path.basename(path))
+        self.pause_btn.set_image(Gtk.Image.new_from_icon_name(
+            "media-playback-pause-symbolic", Gtk.IconSize.BUTTON))
+        self.stack.set_visible_child_name("player")
+        self.play_when_sized(self.player, widget, lambda: self.player)
+
+    def player_pad_added(self, _demux, pad):
+        if not pad.get_name().startswith("audio_"):
+            return
+        chain = Gst.parse_bin_from_description(
+            "queue ! aacparse ! avdec_aac ! audioconvert ! audioresample ! autoaudiosink", True)
+        self.player.add(chain)
+        chain.sync_state_with_parent()
+        pad.link(chain.get_static_pad("sink"))
+
+    def toggle_pause(self):
+        if not self.player:
+            return
+        playing = self.player.get_state(0)[1] == Gst.State.PLAYING
+        self.player.set_state(Gst.State.PAUSED if playing else Gst.State.PLAYING)
+        icon = "media-playback-start-symbolic" if playing else "media-playback-pause-symbolic"
+        self.pause_btn.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+
+    def on_player_error(self, _bus, msg):
+        err, dbg = msg.parse_error()
+        print(f"tb-camera: playback: {err.message}\n{dbg}", file=sys.stderr)
+        self.stop_player()
+        self.show_toast(f"Cannot play: {err.message}")
+
+    def stop_player(self):
+        if self.player:
+            self.player.get_bus().remove_signal_watch()
+            self.player.set_state(Gst.State.NULL)
+            self.player = None
+        if self.stack.get_visible_child_name() == "player":
+            self.stack.set_visible_child_name("viewer")
+        return False
+
+    def on_swipe(self, _g, vx, _vy):
+        if abs(vx) < 300 or not self.viewer_files:
+            return
+        step = 1 if vx < 0 else -1
+        new = self.viewer_pos + step
+        if 0 <= new < len(self.viewer_files):
+            self.viewer_pos = new
+            self.load_viewer()
+
+    def delete_current(self):
+        if not self.viewer_files:
+            return
+        path = self.viewer_files.pop(self.viewer_pos)
+        try:
+            Gio.File.new_for_path(path).trash(None)
+        except GLib.Error:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if not self.viewer_files:
+            self.close_viewer()
+            return
+        self.viewer_pos = min(self.viewer_pos, len(self.viewer_files) - 1)
+        self.load_viewer()
+
+
+class CameraApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.win = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        Handy.init()
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+
+    def do_activate(self):
+        if not self.win:
+            self.win = CameraWindow(self)
+        self.win.show_all()
+        self.win.present()
+
+
+if __name__ == "__main__":
+    Gst.init(None)
+    sys.exit(CameraApp().run(sys.argv))

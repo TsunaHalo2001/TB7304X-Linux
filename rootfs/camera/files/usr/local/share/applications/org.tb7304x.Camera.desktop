@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Camera
+Comment=Take photos with the front and rear cameras
+Exec=tb-camera
+Icon=camera-photo
+Terminal=false
+Type=Application
+Categories=GTK;AudioVideo;Video;Photography;
+Keywords=camera;photo;picture;selfie;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

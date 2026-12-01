@@ -1,0 +1,13 @@
+[Unit]
+Description=Grow the root filesystem to the whole userdata partition
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/resize2fs /dev/mmcblk0p22
+ExecStartPost=/bin/systemctl disable resize-rootfs.service
+RemainAfterExit=yes
+
+[Install]
+WantedBy=basic.target

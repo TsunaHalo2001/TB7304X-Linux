@@ -1,0 +1,12 @@
+[Unit]
+Description=TB-7304X: unblock Wi-Fi left blocked by a suspend that never woke
+ConditionPathExists=/var/lib/tb7304x-wifi-sleep
+After=mt6625-wifi.service systemd-rfkill.service
+
+[Service]
+Type=oneshot
+# systemd-rfkill restores the saved (blocked) state when the driver registers; let it finish first
+ExecStart=/bin/sh -c "sleep 5; rfkill unblock wlan; rm -f /var/lib/tb7304x-wifi-sleep"
+
+[Install]
+WantedBy=multi-user.target

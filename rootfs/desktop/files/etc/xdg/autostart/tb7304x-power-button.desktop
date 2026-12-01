@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Power button
+Exec=/usr/local/sbin/power-button
+NoDisplay=true

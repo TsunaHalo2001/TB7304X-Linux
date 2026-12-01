@@ -1,0 +1,7 @@
+// The power-button watcher locks the desktop and suspends the tablet
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.lock-sessions" ||
+         action.id == "org.freedesktop.login1.suspend" ||
+         action.id == "org.freedesktop.login1.suspend-multiple-sessions") && subject.isInGroup("video"))
+        return polkit.Result.YES;
+});

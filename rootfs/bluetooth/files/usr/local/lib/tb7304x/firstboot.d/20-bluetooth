@@ -1,0 +1,14 @@
+#!/bin/sh
+# Copy this tablet's Bluetooth address and radio settings from its stock nvdata partition (read only),
+# and present it as a tablet. Without the record the chip runs on a placeholder address.
+NVDATA=/dev/mmcblk0p18
+FW=/lib/firmware
+sed -i 's/^#Class = 0x000100/Class = 0x00011C/' /etc/bluetooth/main.conf
+mkdir -p $FW/nvram
+debugfs -R "dump /APCFG/APRDEB/BT_Addr $FW/nvram/BT_Addr" $NVDATA 2>/dev/null
+if [ ! -s $FW/nvram/BT_Addr ]; then
+	rm -f $FW/nvram/BT_Addr
+	echo "tb7304x bluetooth: factory record not found on $NVDATA" > /dev/kmsg
+	exit 1
+fi
+chmod 600 $FW/nvram/BT_Addr

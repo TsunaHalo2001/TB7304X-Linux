@@ -1,0 +1,21 @@
+#!/bin/sh
+# NetworkManager disconnects Wi-Fi for sleep anyway, and the MT6625 then stays awake through the
+# suspend: about 60 mA more. Block the radio for the suspend, unblock on wake if it was on.
+# After the block the firmware needs a few seconds to report idle before the driver lets the chip
+# sleep; suspending sooner freezes that, so wait (2 s was too short, 5 s enough).
+# On disk, so tb7304x-wifi-unblock.service can undo the block after a crash in suspend
+FLAG=/var/lib/tb7304x-wifi-sleep
+case "$1" in
+pre)
+	if rfkill list wlan | grep -q "Soft blocked: no"; then
+		touch $FLAG
+		rfkill block wlan
+		sleep 5
+	fi ;;
+post)
+	if [ -e $FLAG ]; then
+		rm -f $FLAG
+		rfkill unblock wlan
+	fi ;;
+esac
+exit 0

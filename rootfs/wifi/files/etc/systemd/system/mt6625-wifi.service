@@ -1,0 +1,16 @@
+[Unit]
+Description=MT6625L Wi-Fi (CONSYS/WMT + wlan_gen2) bring-up
+After=systemd-udevd.service systemd-modules-load.service local-fs.target tb7304x-firstboot.service
+Before=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The regulator core turns unused rails off 30 s after boot; start after that
+ExecStartPre=/bin/sh -c "while [ $(cut -d. -f1 /proc/uptime) -lt 35 ]; do sleep 1; done"
+ExecStart=/usr/local/sbin/mt6625-wifi start
+ExecStop=/usr/local/sbin/mt6625-wifi stop
+TimeoutStartSec=150
+
+[Install]
+WantedBy=multi-user.target

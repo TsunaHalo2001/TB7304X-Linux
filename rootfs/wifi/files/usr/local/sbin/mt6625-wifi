@@ -1,0 +1,97 @@
+#!/bin/sh
+# MT6625L Wi-Fi bring-up for the Lenovo TB-7304X (Debian, kernel 6.1.9+), see README.
+#   mt6625-wifi start [force]|stop|status|bt-start [force]
+# Modules live here, outside the module tree, because they must load in this exact order.
+MODDIR=/usr/local/lib/mt6625-wifi
+STATE=/var/lib/mt6625-wifi
+GUARD=$STATE/bringup-in-progress
+BT_GUARD=$STATE/bt-in-progress
+PSM_IDLE_MS=20000
+
+log() { echo "mt6625-wifi: $*"; echo "mt6625-wifi: $*" > /dev/kmsg 2>/dev/null; }
+
+start() {
+	mkdir -p $STATE
+	# A hang during bring-up resets the AP via the watchdog and leaves the guard behind, holding
+	# the number of tries. Retry once on the next boot; after two hangs in a row, wait for
+	# 'mt6625-wifi start force'. A failure without a hang clears the guard: the next boot retries.
+	if [ -e $GUARD ] && [ "$1" != force ]; then
+		n=$(cat $GUARD 2>/dev/null); n=${n:-1}
+		if [ "$n" -ge 2 ]; then
+			log "bring-up hung on $n boots in a row; skipping. Run 'mt6625-wifi start force' to retry."
+			return 1
+		fi
+		log "previous bring-up did not finish (hang/reset?); retrying once"
+		echo $((n + 1)) > $GUARD
+	else
+		echo 1 > $GUARD
+	fi
+	sync
+
+	if ! bring_up; then
+		rm -f $GUARD; sync
+		log "Wi-Fi bring-up failed; the next boot tries again"
+		return 1
+	fi
+	rm -f $GUARD; sync
+	log "mt6625_0 up"
+	nmcli device set mt6625_0 managed yes 2>/dev/null || true
+	bt_start
+}
+
+bring_up() {
+	modprobe cfg80211 || true
+	lsmod | grep -q '^btif ' || insmod $MODDIR/btif.ko || return 1
+	lsmod | grep -q '^mtk_stp_wmt_soc ' || insmod $MODDIR/mtk_stp_wmt_soc.ko patch_num=2 || return 1
+	lsmod | grep -q '^mtk_wmt_wifi_soc ' || insmod $MODDIR/mtk_wmt_wifi_soc.ko || return 1
+	lsmod | grep -q '^wlan_gen2 ' || insmod $MODDIR/wlan_gen2.ko dma_enable=0 || return 1
+	[ -c /dev/wmtWifi ] || { rm -f /dev/wmtWifi; mknod /dev/wmtWifi c 155 0; }
+	# wmt_dbg op 0 = PSM idle time; arguments are hex
+	echo "0 $(printf %x $PSM_IDLE_MS) 0" > /proc/driver/wmt_dbg
+	echo 1 > /dev/wmtWifi || { log "Wi-Fi on failed"; return 1; }
+
+	for i in $(seq 30); do ip link show mt6625_0 >/dev/null 2>&1 && break; sleep 1; done
+	ip link show mt6625_0 >/dev/null 2>&1 || { log "no mt6625_0 netdev"; return 1; }
+}
+
+# Runs after Wi-Fi is up, so a Bluetooth problem can't take Wi-Fi down with it.
+# A hang here resets the AP via the watchdog; the guard keeps it from looping.
+bt_start() {
+	# Same rule as the Wi-Fi guard: a reset during the start leaves the guard holding the number
+	# of tries. Retry once on the next boot; after two in a row, wait for mt6625-wifi bt-start force.
+	if [ -e $BT_GUARD ] && [ "$1" != force ]; then
+		n=$(cat $BT_GUARD 2>/dev/null); n=${n:-1}
+		if [ "$n" -ge 2 ]; then
+			log "Bluetooth start did not finish on $n boots in a row; skipping. Run mt6625-wifi bt-start force to retry."
+			return 0
+		fi
+		log "previous Bluetooth start did not finish (reset?); retrying once"
+		echo $((n + 1)) > $BT_GUARD
+	else
+		echo 1 > $BT_GUARD
+	fi
+	sync
+	modprobe bluetooth && insmod $MODDIR/mt6625_bt.ko || { log "Bluetooth driver failed"; rm -f $BT_GUARD; return 0; }
+	systemctl start bluetooth
+	for i in $(seq 15); do hciconfig hci0 2>/dev/null | grep -q 'UP RUNNING' && break; sleep 1; done
+	hciconfig hci0 2>/dev/null | grep -q 'UP RUNNING' || log "Bluetooth did not power on"
+	rm -f $BT_GUARD; sync
+}
+
+stop() {
+	systemctl stop bluetooth 2>/dev/null
+	timeout 10 hciconfig hci0 down 2>/dev/null
+	rmmod mt6625_bt 2>/dev/null
+	nmcli device disconnect mt6625_0 2>/dev/null
+	[ -c /dev/wmtWifi ] && timeout 20 sh -c 'echo 0 > /dev/wmtWifi' 2>/dev/null
+	for m in wlan_gen2 mtk_wmt_wifi_soc mtk_stp_wmt_soc btif; do rmmod $m 2>/dev/null; done
+	return 0
+}
+
+case "$1" in
+start) start "$2" ;;
+stop) stop ;;
+bt-start) bt_start "$2" ;;
+status) lsmod | grep -E '^(wlan_gen2|mtk_|btif)'; ip -br addr show mt6625_0 2>/dev/null; [ -e $GUARD ] && echo "guard set: $GUARD"; [ -e $BT_GUARD ] && echo "BT guard set: $BT_GUARD ($(cat $BT_GUARD))" ;;
+*) echo "usage: $0 start [force]|stop|status|bt-start [force]"; exit 2 ;;
+esac

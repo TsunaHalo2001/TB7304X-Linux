@@ -1,0 +1,12 @@
+[Unit]
+Description=Power down the unused modem (MD1) domain the bootloader leaves on
+DefaultDependencies=no
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/md1-off
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

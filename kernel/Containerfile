@@ -1,0 +1,11 @@
+# Toolchain for the kernel step (build.py kernel). Debian 12 has OpenSSL 3: Linux 6.1's
+# certs/extract-cert uses OpenSSL's ENGINE API, which OpenSSL 4 removed, so the kernel no
+# longer builds on hosts that ship OpenSSL 4.
+FROM docker.io/library/debian:bookworm
+# On an arm64 host the native gcc is already aarch64-linux-gnu-gcc
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends make gcc libc6-dev flex bison bc libssl-dev \
+    libelf-dev kmod cpio xz-utils \
+ && if [ "$(dpkg --print-architecture)" != arm64 ]; then \
+    apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu; fi \
+ && rm -rf /var/lib/apt/lists/*

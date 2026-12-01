@@ -1,0 +1,9 @@
+#!/bin/sh
+# Backlight on/off (pwm-backlight, 0..1023); the panel keeps scanning, only the backlight changes.
+B=/sys/class/backlight/backlight
+case "$1" in
+on) echo 0 > $B/bl_power; cat $B/max_brightness > $B/brightness ;;
+off) echo 4 > $B/bl_power ;;
+[0-9]*) echo "$1" > $B/brightness ;;
+*) echo "usage: screen on|off|0-$(cat $B/max_brightness)"; echo "now: $(cat $B/brightness)" ;;
+esac

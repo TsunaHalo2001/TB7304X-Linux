@@ -1,0 +1,1949 @@
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 2f361a883..954155acf 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -32,7 +32,7 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
+ 			   io.o vdso.o hyp-stub.o psci.o cpu_ops.o		\
+ 			   return_address.o cpuinfo.o cpu_errata.o		\
+ 			   cpufeature.o alternative.o cacheinfo.o		\
+-			   smp.o smp_spin_table.o topology.o smccc-call.o	\
++			   smp.o smp_spin_table.o smp_mt6735.o topology.o smccc-call.o	\
+ 			   syscall.o proton-pack.o idreg-override.o idle.o	\
+ 			   patching.o
+ 
+diff --git a/arch/arm64/kernel/cpu_ops.c b/arch/arm64/kernel/cpu_ops.c
+index e133011f6..d64079a7b 100644
+--- a/arch/arm64/kernel/cpu_ops.c
++++ b/arch/arm64/kernel/cpu_ops.c
+@@ -19,12 +19,14 @@ extern const struct cpu_operations smp_spin_table_ops;
+ extern const struct cpu_operations acpi_parking_protocol_ops;
+ #endif
+ extern const struct cpu_operations cpu_psci_ops;
++extern const struct cpu_operations mt6735_smp_ops;
+ 
+ static const struct cpu_operations *cpu_ops[NR_CPUS] __ro_after_init;
+ 
+ static const struct cpu_operations *const dt_supported_cpu_ops[] __initconst = {
+ 	&smp_spin_table_ops,
+ 	&cpu_psci_ops,
++	&mt6735_smp_ops,
+ 	NULL,
+ };
+ 
+diff --git a/arch/arm64/kernel/smp_mt6735.c b/arch/arm64/kernel/smp_mt6735.c
+new file mode 100644
+index 000000000..778bb092b
+--- /dev/null
++++ b/arch/arm64/kernel/smp_mt6735.c
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Secondary CPU boot for MT6735M. The firmware's PSCI v0.1 CPU_ON only records
++ * the entry point; the caller powers the core through the SPM. Register layout
++ * and sequence are the stock kernel's.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/printk.h>
++#include <linux/sizes.h>
++#include <linux/smp.h>
++
++#include <asm/cpu_ops.h>
++#include <asm/smp_plat.h>
++
++#define PSCI_0_1_CPU_ON		0x84000003
++
++#define SPM_BASE		0x10006000
++#define SPM_POWERON_CONFIG_SET	0x000
++#define SPM_PWR_STATUS		0x60c
++#define SPM_PWR_STATUS_2ND	0x610
++#define SPM_PROJECT_CODE	0x0b160001
++
++#define PWR_RST_B		BIT(0)
++#define PWR_ISO			BIT(1)
++#define PWR_ON			BIT(2)
++#define PWR_ON_2ND		BIT(3)
++#define PWR_CLK_DIS		BIT(4)
++#define SRAM_CKISO		BIT(5)
++#define SRAM_ISOINT_B		BIT(6)
++#define L1_PDN			BIT(0)
++#define L1_PDN_ACK		BIT(8)
++
++static const struct {
++	u16 pwr_con;
++	u16 l1_pdn;
++	u8 status_bit;
++} mt6735_cpus[] = {
++	[1] = { 0x218, 0x264, 12 },
++	[2] = { 0x21c, 0x26c, 11 },
++	[3] = { 0x220, 0x274, 10 },
++};
++
++static int mt6735_power_on(void __iomem *spm, unsigned int hwid)
++{
++	void __iomem *con = spm + mt6735_cpus[hwid].pwr_con;
++	void __iomem *pdn = spm + mt6735_cpus[hwid].l1_pdn;
++	u32 bit = BIT(mt6735_cpus[hwid].status_bit);
++	u32 v;
++	int ret;
++
++	writel(SPM_PROJECT_CODE, spm + SPM_POWERON_CONFIG_SET);
++	writel(readl(con) | PWR_ON, con);
++	udelay(1);
++	writel(readl(con) | PWR_ON_2ND, con);
++
++	ret = readl_poll_timeout_atomic(spm + SPM_PWR_STATUS, v, v & bit, 1, 10000);
++	if (!ret)
++		ret = readl_poll_timeout_atomic(spm + SPM_PWR_STATUS_2ND, v, v & bit, 1, 10000);
++	if (ret)
++		return ret;
++
++	writel(readl(con) & ~PWR_ISO, con);
++	writel(readl(pdn) & ~L1_PDN, pdn);
++	ret = readl_poll_timeout_atomic(pdn, v, !(v & L1_PDN_ACK), 1, 10000);
++	if (ret)
++		return ret;
++	udelay(1);
++
++	writel(readl(con) | SRAM_ISOINT_B, con);
++	writel(readl(con) & ~SRAM_CKISO, con);
++	writel(readl(con) & ~PWR_CLK_DIS, con);
++	writel(readl(con) | PWR_RST_B, con);
++
++	return 0;
++}
++
++static int mt6735_cpu_init(unsigned int cpu)
++{
++	return 0;
++}
++
++static int mt6735_cpu_prepare(unsigned int cpu)
++{
++	u64 hwid = cpu_logical_map(cpu);
++
++	return hwid && hwid < ARRAY_SIZE(mt6735_cpus) ? 0 : -ENODEV;
++}
++
++static int mt6735_cpu_boot(unsigned int cpu)
++{
++	u64 hwid = cpu_logical_map(cpu);
++	struct arm_smccc_res res;
++	void __iomem *spm;
++	int ret;
++
++	arm_smccc_smc(PSCI_0_1_CPU_ON, hwid, __pa_symbol(secondary_entry), 0,
++		      0, 0, 0, 0, &res);
++	if (res.a0) {
++		pr_err("CPU%u: CPU_ON returned %ld\n", cpu, (long)res.a0);
++		return -EIO;
++	}
++
++	spm = ioremap(SPM_BASE, SZ_4K);
++	if (!spm)
++		return -ENOMEM;
++
++	ret = mt6735_power_on(spm, hwid);
++	if (ret)
++		pr_err("CPU%u: SPM power-on failed, PWR_STATUS %08x\n", cpu,
++		       readl(spm + SPM_PWR_STATUS));
++
++	iounmap(spm);
++	return ret;
++}
++
++const struct cpu_operations mt6735_smp_ops = {
++	.name		= "mediatek,mt6735-smp",
++	.cpu_init	= mt6735_cpu_init,
++	.cpu_prepare	= mt6735_cpu_prepare,
++	.cpu_boot	= mt6735_cpu_boot,
++};
+diff --git a/arch/arm64/kernel/suspend.c b/arch/arm64/kernel/suspend.c
+index 8b02d3108..88087a3c2 100644
+--- a/arch/arm64/kernel/suspend.c
++++ b/arch/arm64/kernel/suspend.c
+@@ -148,6 +148,8 @@ int cpu_suspend(unsigned long arg, int (*fn)(unsigned long))
+ 
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(cpu_suspend);	/* tb7304x-spm: CPU/cluster power-down in s2idle */
++EXPORT_SYMBOL_GPL(cpu_resume);
+ 
+ static int __init cpu_suspend_init(void)
+ {
+diff --git a/drivers/cpufreq/Kconfig.arm b/drivers/cpufreq/Kconfig.arm
+index 82e5de1f6..da9cbf213 100644
+--- a/drivers/cpufreq/Kconfig.arm
++++ b/drivers/cpufreq/Kconfig.arm
+@@ -126,6 +126,12 @@ config ARM_KIRKWOOD_CPUFREQ
+ 	  This adds the CPUFreq driver for Marvell Kirkwood
+ 	  SoCs.
+ 
++config ARM_MT6735_CPUFREQ
++	tristate "MediaTek MT6735M CPUFreq support"
++	depends on ARCH_MEDIATEK && REGULATOR
++	help
++	  CPU frequency scaling for the MT6735M in the Lenovo TB-7304X.
++
+ config ARM_MEDIATEK_CPUFREQ
+ 	tristate "CPU Frequency scaling support for MediaTek SoCs"
+ 	depends on ARCH_MEDIATEK && REGULATOR
+diff --git a/drivers/cpufreq/Makefile b/drivers/cpufreq/Makefile
+index 49b98c62c..21d0de83e 100644
+--- a/drivers/cpufreq/Makefile
++++ b/drivers/cpufreq/Makefile
+@@ -61,6 +61,7 @@ obj-$(CONFIG_ARM_HIGHBANK_CPUFREQ)	+= highbank-cpufreq.o
+ obj-$(CONFIG_ARM_IMX6Q_CPUFREQ)		+= imx6q-cpufreq.o
+ obj-$(CONFIG_ARM_IMX_CPUFREQ_DT)	+= imx-cpufreq-dt.o
+ obj-$(CONFIG_ARM_KIRKWOOD_CPUFREQ)	+= kirkwood-cpufreq.o
++obj-$(CONFIG_ARM_MT6735_CPUFREQ)	+= mt6735-cpufreq.o
+ obj-$(CONFIG_ARM_MEDIATEK_CPUFREQ)	+= mediatek-cpufreq.o
+ obj-$(CONFIG_ARM_MEDIATEK_CPUFREQ_HW)	+= mediatek-cpufreq-hw.o
+ obj-$(CONFIG_MACH_MVEBU_V7)		+= mvebu-cpufreq.o
+diff --git a/drivers/cpufreq/mt6735-cpufreq.c b/drivers/cpufreq/mt6735-cpufreq.c
+new file mode 100644
+index 000000000..2ea9059d6
+--- /dev/null
++++ b/drivers/cpufreq/mt6735-cpufreq.c
+@@ -0,0 +1,220 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * CPU frequency scaling for MT6735M. Operating points and clock registers are
++ * the stock kernel's, using its uncalibrated voltages for the 1092 MHz bin
++ * this tablet runs under stock. 221 MHz isn't offered: the switch below briefly
++ * runs at 273 MHz, too fast for that point's 0.95 V.
++ */
++
++#include <linux/cpu.h>
++#include <linux/cpufreq.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++#include <linux/sizes.h>
++
++#define INFRACFG_BASE		0x10000000
++#define TOP_CKMUXSEL		0x000
++#define  CKMUX_MASK		GENMASK(3, 2)
++#define  CKMUX_ARMPLL		(1 << 2)
++#define  CKMUX_MAINPLL		(2 << 2)
++#define TOP_CKDIV1		0x008
++#define  CKDIV_1		0x08
++#define  CKDIV_2		0x0a
++#define  CKDIV_4		0x0b
++
++#define APMIXED_BASE		0x10209000
++#define AP_PLL_CON2		0x008
++#define  MAINPLL_TO_CPU		BIT(5)
++#define ARMPLL_CON1		0x204
++#define  ARMPLL_PCW_CHG		BIT(31)
++#define  ARMPLL_POSDIV_2	(1 << 24)
++#define  ARMPLL_PCW(mhz)	(((mhz) * 2 / 26) << 14)
++
++/* Stock PMIC dumps show 1.35 V at different vproc values; never go above it */
++#define VSRAM_ABOVE_VPROC_UV	200000
++#define VSRAM_MAX_UV		1350000
++#define BOOT_OPP		3	/* 793 MHz, as left by the bootloader */
++
++static const struct mt6735_opp {
++	unsigned int khz;
++	unsigned int vproc_uv;
++	u32 con1;
++	u32 ckdiv;
++} opps[] = {
++	{ 364000, 1000000, ARMPLL_POSDIV_2 | ARMPLL_PCW(728), CKDIV_2 },
++	{ 494000, 1050000, ARMPLL_POSDIV_2 | ARMPLL_PCW(988), CKDIV_2 },
++	{ 637000, 1100000, ARMPLL_POSDIV_2 | ARMPLL_PCW(637), CKDIV_1 },
++	[BOOT_OPP] = { 793000, 1150000, ARMPLL_POSDIV_2 | ARMPLL_PCW(793), CKDIV_1 },
++	{ 858000, 1187500, ARMPLL_POSDIV_2 | ARMPLL_PCW(858), CKDIV_1 },
++	{ 988000, 1218750, ARMPLL_POSDIV_2 | ARMPLL_PCW(988), CKDIV_1 },
++	{ 1092000, 1250000, ARMPLL_PCW(546), CKDIV_1 },
++};
++
++static struct cpufreq_frequency_table table[ARRAY_SIZE(opps) + 1];
++static void __iomem *infracfg, *apmixed;
++static struct regulator *vproc, *vsram;
++static unsigned int cur_index;
++
++static int mt6735_set_volt(unsigned int vproc_uv)
++{
++	unsigned int vsram_uv = min_t(unsigned int, vproc_uv + VSRAM_ABOVE_VPROC_UV, VSRAM_MAX_UV);
++	int ret;
++
++	if (vproc_uv > regulator_get_voltage(vproc)) {
++		ret = regulator_set_voltage(vsram, vsram_uv, vsram_uv);
++		if (ret)
++			return ret;
++		ret = regulator_set_voltage(vproc, vproc_uv, vproc_uv);
++	} else {
++		ret = regulator_set_voltage(vproc, vproc_uv, vproc_uv);
++		if (ret)
++			return ret;
++		ret = regulator_set_voltage(vsram, vsram_uv, vsram_uv);
++	}
++	usleep_range(100, 200);
++
++	return ret;
++}
++
++/* Runs the CPUs from MAINPLL / 4 (273 MHz) while ARMPLL relocks */
++static void mt6735_set_clock(const struct mt6735_opp *opp)
++{
++	unsigned long flags;
++
++	local_irq_save(flags);
++
++	writel(CKDIV_4, infracfg + TOP_CKDIV1);
++	dsb(sy);
++	writel(readl(apmixed + AP_PLL_CON2) | MAINPLL_TO_CPU, apmixed + AP_PLL_CON2);
++	dsb(sy);
++	udelay(3);
++	writel((readl(infracfg + TOP_CKMUXSEL) & ~CKMUX_MASK) | CKMUX_MAINPLL,
++	       infracfg + TOP_CKMUXSEL);
++	dsb(sy);
++
++	writel(opp->con1 | ARMPLL_PCW_CHG, apmixed + ARMPLL_CON1);
++	dsb(sy);
++	udelay(20);
++
++	writel((readl(infracfg + TOP_CKMUXSEL) & ~CKMUX_MASK) | CKMUX_ARMPLL,
++	       infracfg + TOP_CKMUXSEL);
++	dsb(sy);
++	writel(readl(apmixed + AP_PLL_CON2) & ~MAINPLL_TO_CPU, apmixed + AP_PLL_CON2);
++	dsb(sy);
++	writel(opp->ckdiv, infracfg + TOP_CKDIV1);
++	dsb(sy);
++
++	local_irq_restore(flags);
++}
++
++static int mt6735_target_index(struct cpufreq_policy *policy, unsigned int index)
++{
++	const struct mt6735_opp *opp = &opps[index];
++	int ret;
++
++	if (index > cur_index) {
++		ret = mt6735_set_volt(opp->vproc_uv);
++		if (ret)
++			return ret;
++	}
++
++	mt6735_set_clock(opp);
++
++	if (index < cur_index) {
++		ret = mt6735_set_volt(opp->vproc_uv);
++		if (ret)
++			pr_warn("mt6735-cpufreq: keeping higher voltage: %d\n", ret);
++	}
++
++	cur_index = index;
++	return 0;
++}
++
++static unsigned int mt6735_get(unsigned int cpu)
++{
++	return opps[cur_index].khz;
++}
++
++static int mt6735_cpufreq_init(struct cpufreq_policy *policy)
++{
++	cpumask_setall(policy->cpus);
++	policy->freq_table = table;
++	policy->cpuinfo.transition_latency = 200 * NSEC_PER_USEC;
++	/* The governor stops during system suspend; park at the lowest OPP, not wherever it was */
++	policy->suspend_freq = opps[0].khz;
++	return 0;
++}
++
++static struct cpufreq_driver mt6735_cpufreq_driver = {
++	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK | CPUFREQ_IS_COOLING_DEV,
++	.verify		= cpufreq_generic_frequency_table_verify,
++	.target_index	= mt6735_target_index,
++	.get		= mt6735_get,
++	.init		= mt6735_cpufreq_init,
++	.name		= "mt6735-cpufreq",
++	.attr		= cpufreq_generic_attr,
++	.suspend	= cpufreq_generic_suspend,
++};
++
++static int __init mt6735_cpufreq_module_init(void)
++{
++	u32 pll;
++	int i, ret;
++
++	if (!of_machine_is_compatible("lenovo,tb7304x"))
++		return -ENODEV;
++
++	infracfg = ioremap(INFRACFG_BASE, SZ_4K);
++	apmixed = ioremap(APMIXED_BASE, SZ_4K);
++	if (!infracfg || !apmixed) {
++		ret = -ENOMEM;
++		goto err_iounmap;
++	}
++
++	/* Only start from the state the bootloader is known to leave */
++	pll = readl(apmixed + ARMPLL_CON1) & ~ARMPLL_PCW_CHG;
++	if (pll != opps[BOOT_OPP].con1 ||
++	    (readl(infracfg + TOP_CKMUXSEL) & CKMUX_MASK) != CKMUX_ARMPLL ||
++	    readl(infracfg + TOP_CKDIV1) != CKDIV_1) {
++		pr_err("mt6735-cpufreq: unexpected clock state, pll %08x\n", pll);
++		ret = -ENODEV;
++		goto err_iounmap;
++	}
++	cur_index = BOOT_OPP;
++
++	vproc = regulator_get(NULL, "vproc");
++	vsram = regulator_get(NULL, "vsram");
++	if (IS_ERR(vproc) || IS_ERR(vsram)) {
++		ret = -EPROBE_DEFER;
++		goto err_regulator;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(opps); i++)
++		table[i].frequency = opps[i].khz;
++	table[i].frequency = CPUFREQ_TABLE_END;
++
++	ret = cpufreq_register_driver(&mt6735_cpufreq_driver);
++	if (ret)
++		goto err_regulator;
++
++	return 0;
++
++err_regulator:
++	if (!IS_ERR(vproc))
++		regulator_put(vproc);
++	if (!IS_ERR(vsram))
++		regulator_put(vsram);
++err_iounmap:
++	if (infracfg)
++		iounmap(infracfg);
++	if (apmixed)
++		iounmap(apmixed);
++	return ret;
++}
++module_init(mt6735_cpufreq_module_init);
++
++MODULE_DESCRIPTION("MT6735M CPU frequency scaling");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/cpuidle/Kconfig.arm b/drivers/cpuidle/Kconfig.arm
+index 747aa5373..6e5202706 100644
+--- a/drivers/cpuidle/Kconfig.arm
++++ b/drivers/cpuidle/Kconfig.arm
+@@ -35,6 +35,22 @@ config ARM_PSCI_CPUIDLE_DOMAIN
+ 	  which is needed to support the hierarchical DT based layout of the
+ 	  idle states.
+ 
++config ARM_TB7304X_CPUIDLE
++	tristate "WFI cpuidle driver for the Lenovo TB-7304X (MT6735M)"
++	depends on ARM64
++	help
++	  The stock firmware offers no PSCI idle states. This registers WFI-only
++	  states, one of them with ->enter_s2idle, so suspend-to-idle freezes the
++	  tick and suspends timekeeping.
++
++config ARM_TB7304X_SPM
++	tristate "MT6735M SPM deep idle in suspend-to-idle for the Lenovo TB-7304X"
++	depends on ARM_TB7304X_CPUIDLE && MTK_PMIC_WRAP
++	help
++	  Runs MediaTek's deep idle SPM code in the s2idle state of the TB-7304X
++	  cpuidle driver: the 26 MHz clock stops and DRAM goes to self-refresh
++	  until a wake source fires. Load it after cpuidle-tb7304x.
++
+ config ARM_BIG_LITTLE_CPUIDLE
+ 	bool "Support for ARM big.LITTLE processors"
+ 	depends on ARCH_VEXPRESS_TC2_PM || ARCH_EXYNOS || COMPILE_TEST
+diff --git a/drivers/cpuidle/Makefile b/drivers/cpuidle/Makefile
+index d103342b7..0b9535bca 100644
+--- a/drivers/cpuidle/Makefile
++++ b/drivers/cpuidle/Makefile
+@@ -24,6 +24,8 @@ obj-$(CONFIG_ARM_EXYNOS_CPUIDLE)        += cpuidle-exynos.o
+ obj-$(CONFIG_ARM_CPUIDLE)		+= cpuidle-arm.o
+ obj-$(CONFIG_ARM_PSCI_CPUIDLE)		+= cpuidle-psci.o
+ obj-$(CONFIG_ARM_PSCI_CPUIDLE_DOMAIN)	+= cpuidle-psci-domain.o
++obj-$(CONFIG_ARM_TB7304X_CPUIDLE)	+= cpuidle-tb7304x.o
++obj-$(CONFIG_ARM_TB7304X_SPM)		+= tb7304x-spm.o
+ obj-$(CONFIG_ARM_TEGRA_CPUIDLE)		+= cpuidle-tegra.o
+ obj-$(CONFIG_ARM_QCOM_SPM_CPUIDLE)	+= cpuidle-qcom-spm.o
+ 
+diff --git a/drivers/cpuidle/cpuidle-tb7304x.c b/drivers/cpuidle/cpuidle-tb7304x.c
+new file mode 100644
+index 000000000..0c7296b0a
+--- /dev/null
++++ b/drivers/cpuidle/cpuidle-tb7304x.c
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * WFI-only cpuidle driver for the MT6735M (TB-7304X). The stock firmware has no PSCI idle
++ * states, so there is no cpuidle driver, and without one suspend-to-idle never freezes the
++ * tick: CLOCK_MONOTONIC keeps running while user space is frozen and systemd's service
++ * watchdogs fire on resume. State 1 is plain WFI too, but has ->enter_s2idle, which is what
++ * lets s2idle freeze the tick and suspend timekeeping.
++ */
++#include <linux/cpuidle.h>
++#include <linux/module.h>
++#include <asm/barrier.h>
++
++/* cpu_do_idle() is not exported; without pseudo-NMI it is just this */
++static inline void tb_wfi(void)
++{
++	dsb(sy);
++	wfi();
++}
++
++static int tb_enter_wfi(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
++{
++	tb_wfi();
++	return index;
++}
++
++static int tb_enter_s2idle(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
++{
++	tb_wfi();
++	return 0;
++}
++
++static struct cpuidle_driver tb_idle_driver = {
++	.name = "tb7304x_idle",
++	.owner = THIS_MODULE,
++	.states = {
++		{
++			.enter = tb_enter_wfi,
++			.exit_latency = 1,
++			.target_residency = 1,
++			.name = "WFI",
++			.desc = "ARM WFI",
++		},
++		{
++			.enter = tb_enter_wfi,
++			.enter_s2idle = tb_enter_s2idle,
++			.exit_latency = 1,
++			.target_residency = 1000000,
++			.name = "WFI-S2I",
++			.desc = "WFI, used for s2idle",
++		},
++	},
++	.state_count = 2,
++};
++
++static int __init tb_idle_init(void)
++{
++	return cpuidle_register(&tb_idle_driver, NULL);
++}
++
++static void __exit tb_idle_exit(void)
++{
++	cpuidle_unregister(&tb_idle_driver);
++}
++
++module_init(tb_idle_init);
++module_exit(tb_idle_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("WFI cpuidle driver so suspend-to-idle freezes timekeeping on TB-7304X");
+diff --git a/drivers/cpuidle/tb7304x-spm-fw.h b/drivers/cpuidle/tb7304x-spm-fw.h
+new file mode 100644
+index 000000000..75c007779
+--- /dev/null
++++ b/drivers/cpuidle/tb7304x-spm-fw.h
+@@ -0,0 +1,336 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* MT6735M SPM suspend PCM code "pcm_suspend_v0.5.4.4_20150904-slow_dvs" from MediaTek's GPL kernel (mt_spm_sleep.c) */
++static const u32 spm_suspend_fw[1023] = {
++	0x81429801, 0xd80001e5, 0x17c07c1f, 0x18c0001f, 0x10001124, 0x1910001f,
++	0x10001124, 0xa1108404, 0xe0c00004, 0x1910001f, 0x10001124, 0x1a00001f,
++	0x10006604, 0xc0c03cc0, 0xe2200007, 0x1a00001f, 0x100062c4, 0x1890001f,
++	0x100062c4, 0xa0940402, 0x1b00001f, 0x10000001, 0x1910001f, 0x10006310,
++	0x80c39001, 0xd8200443, 0xe2000002, 0x80c10001, 0x1b00001f, 0xbf7ce7ff,
++	0xd8200443, 0x17c07c1f, 0x1b00001f, 0x7f7ce7ff, 0xf0000000, 0x17c07c1f,
++	0x81429801, 0xd8000665, 0x17c07c1f, 0x18c0001f, 0x10001124, 0x1910001f,
++	0x10001124, 0x81308404, 0xe0c00004, 0x1910001f, 0x10001124, 0x1a00001f,
++	0x10006604, 0xc0c03cc0, 0xe2200007, 0x1a00001f, 0x100062c4, 0x1890001f,
++	0x100062c4, 0x80b40402, 0x1b00001f, 0x00801001, 0x1910001f, 0x10006310,
++	0x80c39001, 0xd82008c3, 0xe2000002, 0x80c10001, 0x1b00001f, 0x6ffcf7ff,
++	0xd80008c3, 0x17c07c1f, 0x1b00001f, 0xaffce7ff, 0xf0000000, 0x17c07c1f,
++	0x81f58407, 0x81f68407, 0x1800001f, 0x17cf0f3f, 0x1b80001f, 0x20000000,
++	0x1800001f, 0x17cf0f16, 0xa1d28407, 0x81f20407, 0x81409801, 0xd8000b25,
++	0x17c07c1f, 0x18c0001f, 0x10006234, 0xc0c02840, 0x1200041f, 0x80310400,
++	0x1b80001f, 0x2000000a, 0xa0110400, 0x81f00407, 0xa1dd0407, 0x18c0001f,
++	0x100062d8, 0xc0c02b00, 0x1200041f, 0x81fd0407, 0xc2803da0, 0x1290041f,
++	0x1b00001f, 0x6ffcf7ff, 0xf0000000, 0x17c07c1f, 0x1b00001f, 0x2f7ce7ff,
++	0x1b80001f, 0x20000004, 0xd80013ec, 0x17c07c1f, 0x1880001f, 0x10006320,
++	0xc0c02e20, 0xe080000f, 0xd8200f43, 0x17c07c1f, 0x1b00001f, 0x6ffcf7ff,
++	0xd00013e0, 0x17c07c1f, 0xe080001f, 0x81409801, 0xd80011c5, 0x17c07c1f,
++	0x18c0001f, 0x10214094, 0x1910001f, 0x1020e374, 0xe0c00004, 0x18c0001f,
++	0x10214098, 0x1910001f, 0x1020e378, 0xe0c00004, 0x1910001f, 0x10213378,
++	0x18c0001f, 0x10006234, 0xc0c02a20, 0x17c07c1f, 0x18c0001f, 0x100062d8,
++	0xc0c02c20, 0x17c07c1f, 0xc2803da0, 0x1290841f, 0xa1d20407, 0x81f28407,
++	0xa1d68407, 0x1800001f, 0x17cf0f3f, 0x1800001f, 0x17ff0f3f, 0x19c0001f,
++	0x001c2397, 0x1b00001f, 0x2f7cefff, 0xf0000000, 0x17c07c1f, 0x81411801,
++	0xd8001545, 0x17c07c1f, 0x18c0001f, 0x10006240, 0xe0e00016, 0xe0e0001e,
++	0xe0e0000e, 0xe0e0000f, 0x803e0400, 0x1b80001f, 0x20000222, 0x80380400,
++	0x1b80001f, 0x20000280, 0x803b0400, 0x1b80001f, 0x2000001a, 0x803d0400,
++	0x1b80001f, 0x20000208, 0x80340400, 0x80310400, 0xe8208000, 0x10210044,
++	0x00000100, 0x1b80001f, 0x20000068, 0x1b80001f, 0x2000000a, 0x18c0001f,
++	0x10006240, 0xe0e0000d, 0xd8001c05, 0x17c07c1f, 0x1b80001f, 0x20000020,
++	0x18c0001f, 0x102130f0, 0x1910001f, 0x102130f0, 0xa9000004, 0x10000000,
++	0xe0c00004, 0x1b80001f, 0x2000000a, 0x89000004, 0xefffffff, 0xe0c00004,
++	0x18c0001f, 0x102140f4, 0x1910001f, 0x102140f4, 0xa9000004, 0x02000000,
++	0xe0c00004, 0x1b80001f, 0x2000000a, 0x89000004, 0xfdffffff, 0xe0c00004,
++	0x1910001f, 0x102140f4, 0x81fa0407, 0x81f08407, 0xe8208000, 0x10006354,
++	0x001fdaa3, 0xa9c00007, 0x60010000, 0xc2803da0, 0x1291041f, 0x1b00001f,
++	0xbf7ce7ff, 0x1950001f, 0x100062c4, 0x80c41401, 0xd8001e43, 0x17c07c1f,
++	0x1b00001f, 0xaffce7ff, 0xf0000000, 0x17c07c1f, 0x1b80001f, 0x20000fdf,
++	0x1a50001f, 0x10006608, 0x80c9a401, 0x810ba401, 0x10920c1f, 0xa0979002,
++	0x80ca2401, 0xa0938c02, 0x8080080d, 0xd82022a2, 0x17c07c1f, 0x81f08407,
++	0xa9c00007, 0x60010000, 0x1b00001f, 0x2f7ce7ff, 0x1b80001f, 0x20000004,
++	0xd800280c, 0x17c07c1f, 0x1b00001f, 0xbf7ce7ff, 0x1950001f, 0x100062c4,
++	0x80c41401, 0xd8002803, 0x17c07c1f, 0x1b00001f, 0xaffce7ff, 0xd0002800,
++	0x17c07c1f, 0x89c00007, 0x9ffeffff, 0x1880001f, 0x10006320, 0xc0c02cc0,
++	0xe080000f, 0xd8002023, 0x17c07c1f, 0xe080001f, 0xa1da0407, 0xe8208000,
++	0x10210048, 0x00000100, 0x1b80001f, 0x20000068, 0xa0110400, 0xa0140400,
++	0xa0180400, 0xa01b0400, 0xa01d0400, 0x1b80001f, 0x20000068, 0xa01e0400,
++	0x1b80001f, 0x20000104, 0x81411801, 0xd80026a5, 0x17c07c1f, 0x18c0001f,
++	0x10006240, 0xc0c02c20, 0x17c07c1f, 0xc2803da0, 0x1291841f, 0x1b00001f,
++	0x6ffcf7ff, 0x1950001f, 0x100062c4, 0x80c41401, 0xd8202803, 0x17c07c1f,
++	0x1b00001f, 0x7f7ce7ff, 0xf0000000, 0x17c07c1f, 0xe0f07f16, 0x1380201f,
++	0xe0f07f1e, 0x1380201f, 0xe0f07f0e, 0x1b80001f, 0x20000100, 0xe0f07f0c,
++	0xe0f07f0d, 0xe0f07e0d, 0xe0f07c0d, 0xe0f0780d, 0xe0f0700d, 0xf0000000,
++	0x17c07c1f, 0xe0f07f0d, 0xe0f07f1d, 0xe0f07f1f, 0xe0f07f1e, 0xe0f07f12,
++	0xf0000000, 0x17c07c1f, 0xe0e00016, 0x1380201f, 0xe0e0001e, 0x1380201f,
++	0xe0e0000e, 0xe0e0000c, 0xe0e0000d, 0xf0000000, 0x17c07c1f, 0xe0e0000f,
++	0xe0e0001e, 0xe0e00012, 0xf0000000, 0x17c07c1f, 0x1112841f, 0xa1d08407,
++	0xd8202d84, 0x80eab401, 0xd8002d03, 0x01200404, 0x1a00001f, 0x10006814,
++	0xe2000003, 0xf0000000, 0x17c07c1f, 0xa1d00407, 0x1b80001f, 0x20000100,
++	0x80ea3401, 0x1a00001f, 0x10006814, 0xe2000003, 0xf0000000, 0x17c07c1f,
++	0x81499801, 0xd82030a5, 0x17c07c1f, 0xd82035c2, 0x17c07c1f, 0x18d0001f,
++	0x40000000, 0x18d0001f, 0x70000000, 0xd8002fa2, 0x00a00402, 0x814a1801,
++	0xd8203205, 0x17c07c1f, 0xd82035c2, 0x17c07c1f, 0x18d0001f, 0x40000000,
++	0x18d0001f, 0x80000000, 0xd8003102, 0x00a00402, 0x814a9801, 0xd8203365,
++	0x17c07c1f, 0xd82035c2, 0x17c07c1f, 0x18d0001f, 0x40000000, 0x18d0001f,
++	0xc0000000, 0xd8003262, 0x00a00402, 0x814c1801, 0xd82034c5, 0x17c07c1f,
++	0xd82035c2, 0x17c07c1f, 0x18d0001f, 0x40000000, 0x18d0001f, 0xa0000000,
++	0xd80033c2, 0x00a00402, 0xd82035c2, 0x17c07c1f, 0x18d0001f, 0x40000000,
++	0x18d0001f, 0x40000000, 0xd80034c2, 0x00a00402, 0xf0000000, 0x17c07c1f,
++	0x81441801, 0xd8203825, 0x17c07c1f, 0x1a00001f, 0x10006604, 0xc0c03cc0,
++	0xe2200004, 0xc0c02f40, 0x1093041f, 0xc0c03cc0, 0xe2200003, 0xc0c02f40,
++	0x1093041f, 0xc0c03cc0, 0xe2200002, 0xc0c02f40, 0x1093041f, 0x1a00001f,
++	0x100062c4, 0x1890001f, 0x100062c4, 0xa0908402, 0xe2000002, 0x1b00001f,
++	0x00801001, 0xf0000000, 0x17c07c1f, 0x1a00001f, 0x100062c4, 0x1890001f,
++	0x100062c4, 0x80b08402, 0xe2000002, 0x81441801, 0xd8203c45, 0x17c07c1f,
++	0x1a00001f, 0x10006604, 0xc0c03cc0, 0xe2200003, 0xc0c02f40, 0x1093041f,
++	0xc0c03cc0, 0xe2200004, 0xc0c02f40, 0x1093041f, 0xc0c03cc0, 0xe2200005,
++	0xc0c02f40, 0x1093041f, 0x1b00001f, 0x00000801, 0xf0000000, 0x17c07c1f,
++	0x18d0001f, 0x10006604, 0x10cf8c1f, 0xd8203cc3, 0x17c07c1f, 0xf0000000,
++	0x17c07c1f, 0x18c0001f, 0x10006b18, 0x1910001f, 0x10006b18, 0xa1002804,
++	0xe0c00004, 0xf0000000, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
++	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
++	0x17c07c1f, 0x17c07c1f, 0x1840001f, 0x00000001, 0xa1d48407, 0x1990001f,
++	0x10006b08, 0xe8208000, 0x10006b18, 0x00000000, 0x81441801, 0xd8204565,
++	0x17c07c1f, 0x1910001f, 0x100062c4, 0x80849001, 0x1a00001f, 0x10006b0c,
++	0x1950001f, 0x10006b0c, 0xa1508805, 0xe2000005, 0x18c0001f, 0x2f7ce7ff,
++	0x80809001, 0x81600801, 0xa0d59403, 0xa0d60803, 0xd8004465, 0x17c07c1f,
++	0x80841001, 0x81600801, 0xa0db9403, 0xa0de0803, 0xd8004465, 0x17c07c1f,
++	0x80f60403, 0xe8208000, 0x10006310, 0x0b160c38, 0x13000c1f, 0x1b80001f,
++	0xd00f0000, 0xd00045a0, 0x17c07c1f, 0x1b00001f, 0x2f7ce7ff, 0x81469801,
++	0xd8204705, 0x17c07c1f, 0x1b80001f, 0xd00f0000, 0x8880000c, 0x2f7ce7ff,
++	0xd80069e2, 0x17c07c1f, 0xd0004740, 0x17c07c1f, 0x1b80001f, 0x500f0000,
++	0xe8208000, 0x10006354, 0x001fdaa3, 0xc0c07900, 0x81401801, 0xd8004c65,
++	0x17c07c1f, 0x81f60407, 0x18c0001f, 0x10006200, 0xc0c07780, 0x12807c1f,
++	0xe8208000, 0x1000625c, 0x00000001, 0x1b80001f, 0x20000080, 0xc0c07780,
++	0x1280041f, 0x18c0001f, 0x10006208, 0xc0c07780, 0x12807c1f, 0xe8208000,
++	0x10006244, 0x00000001, 0x1b80001f, 0x20000080, 0xc0c07780, 0x1280041f,
++	0x18c0001f, 0x10006290, 0xc0c07780, 0x12807c1f, 0xc0c07780, 0x1280041f,
++	0x18c0001f, 0x100062dc, 0xe0c00001, 0xc2803da0, 0x1292041f, 0x81469801,
++	0xd8004d45, 0x17c07c1f, 0x8880000c, 0x2f7ce7ff, 0xd8006542, 0x17c07c1f,
++	0xc0c079a0, 0x17c07c1f, 0x18c0001f, 0x10006294, 0xe0f07fff, 0xe0e00fff,
++	0xe0e000ff, 0x81449801, 0xd8005045, 0x17c07c1f, 0x1a00001f, 0x10006604,
++	0xe2200001, 0xc0c03cc0, 0x17c07c1f, 0xe2200006, 0x18c0001f, 0x1000111c,
++	0x1910001f, 0x1000111c, 0xa1108404, 0xe0c00004, 0xc0c03cc0, 0x17c07c1f,
++	0xa1d38407, 0xa1d98407, 0xa0108400, 0xa0120400, 0xa0148400, 0xa0150400,
++	0xa0158400, 0xa01b8400, 0xa01c0400, 0xa01c8400, 0xa0188400, 0xa0190400,
++	0xa0198400, 0x81441801, 0xd82054e5, 0x17c07c1f, 0x1910001f, 0x10006b0c,
++	0x1a00001f, 0x100062c4, 0x1950001f, 0x100062c4, 0x80809001, 0x81748405,
++	0xa1548805, 0xe2000005, 0x1a00001f, 0x10006b0c, 0x80c51801, 0x81308404,
++	0xa1108c04, 0xe2000004, 0x1b00001f, 0x2f7ce7ff, 0x80c09401, 0xc8e03603,
++	0x17c07c1f, 0xe8208000, 0x10006310, 0x0b1603f8, 0x1950001f, 0x100062c4,
++	0x80841401, 0x81600801, 0x18c0001f, 0xaf7ce7ff, 0xa0de0803, 0xa0db9403,
++	0x13000c1f, 0xe8208000, 0x100010f8, 0x00000454, 0xe8208000, 0x100010fc,
++	0x00003e62, 0xe8208000, 0x10001100, 0x00000454, 0xe8208000, 0x10001104,
++	0x00002262, 0x1a00001f, 0x10006604, 0xc0c03cc0, 0xe2200002, 0x1b80001f,
++	0x90100000, 0x80c00001, 0xc8c00903, 0x17c07c1f, 0x18d0001f, 0x10006284,
++	0x80810c01, 0xd8205c62, 0x17c07c1f, 0x18d0001f, 0x100062c4, 0x80840c01,
++	0xd8005c62, 0x17c07c1f, 0x18c0001f, 0x10001124, 0x1910001f, 0x10001124,
++	0xa1108404, 0xe0c00004, 0x1910001f, 0x10001124, 0x1a00001f, 0x10006604,
++	0xe2200007, 0x1a00001f, 0x100062c4, 0x1890001f, 0x100062c4, 0xa0940402,
++	0xe2000002, 0x80c10001, 0xc8c01423, 0x17c07c1f, 0x1b00001f, 0x2f7ce7ff,
++	0x18c0001f, 0x10006294, 0xe0e001fe, 0xe0e003fc, 0xe0e007f8, 0xe0e00ff0,
++	0x1b80001f, 0x20000020, 0xe0f07ff0, 0xe0f07f00, 0x81449801, 0xd80060e5,
++	0x17c07c1f, 0x1a00001f, 0x10006604, 0xe2200006, 0xc0c03cc0, 0x17c07c1f,
++	0xe2200000, 0x18c0001f, 0x1000111c, 0x1910001f, 0x1000111c, 0x81308404,
++	0xe0c00004, 0xc0c03cc0, 0x17c07c1f, 0x1b80001f, 0x200016a8, 0xc0c03cc0,
++	0xe2200003, 0x1880001f, 0x100010f8, 0xe0a00618, 0x1880001f, 0x10001100,
++	0xe0a00618, 0x18d0001f, 0x10006b6c, 0x1880001f, 0x100010fc, 0xe0800003,
++	0x1880001f, 0x10001104, 0x11080c1f, 0xe0800004, 0x80388400, 0x80390400,
++	0x80398400, 0x1b80001f, 0x20000300, 0x803b8400, 0x803c0400, 0x803c8400,
++	0x1b80001f, 0x20000300, 0x80348400, 0x80350400, 0x80358400, 0x1b80001f,
++	0x20000104, 0x10007c1f, 0x81f38407, 0x81f98407, 0x81f90407, 0x81f40407,
++	0x81401801, 0xd80069e5, 0x17c07c1f, 0x18c0001f, 0x100062dc, 0xe0c0001f,
++	0x18c0001f, 0x10006290, 0x1212841f, 0xc0c07500, 0x12807c1f, 0xc0c07500,
++	0x1280041f, 0x18c0001f, 0x10006208, 0x1212841f, 0xc0c07500, 0x12807c1f,
++	0xe8208000, 0x10006244, 0x00000000, 0x1b80001f, 0x20000080, 0xc0c07500,
++	0x1280041f, 0x18c0001f, 0x10006200, 0x1212841f, 0xc0c07500, 0x12807c1f,
++	0xe8208000, 0x1000625c, 0x00000000, 0x1b80001f, 0x20000080, 0xc0c07500,
++	0x1280041f, 0xe8208000, 0x10006824, 0x000f0000, 0x81f48407, 0xa1d60407,
++	0x81f10407, 0xa1db0407, 0xe8208000, 0x10006310, 0x0b160008, 0xc2803da0,
++	0x1293841f, 0x18c0001f, 0x10006b14, 0xe0c0000c, 0x18c0001f, 0x10006b68,
++	0x1950001f, 0x100063c0, 0xe0c00005, 0x81441801, 0xd8207085, 0x10c0041f,
++	0x1910001f, 0x100062c4, 0x80849001, 0x1a00001f, 0x10006b0c, 0x1910001f,
++	0x10006b0c, 0xa0908804, 0xe2000002, 0x81441801, 0xd8207085, 0x10c0041f,
++	0x1910001f, 0x100062c4, 0x80809001, 0x81600801, 0xa0d59403, 0xa0d60803,
++	0xd8007025, 0x17c07c1f, 0x80841001, 0x81600801, 0xa0db9403, 0xa0de0803,
++	0xd8007025, 0x17c07c1f, 0x80f60403, 0xe8208000, 0x10006310, 0x0b160c38,
++	0x13000c1f, 0x1b80001f, 0x900a0000, 0x88900001, 0x10006814, 0xd8206de2,
++	0x17c07c1f, 0x18d0001f, 0x10006b6c, 0x78a00003, 0x0000beef, 0xd80072a2,
++	0x17c07c1f, 0xc0c07a40, 0x17c07c1f, 0xd0006de0, 0x17c07c1f, 0x1910001f,
++	0x10006b0c, 0x1a00001f, 0x100062c4, 0x1950001f, 0x100062c4, 0x80809001,
++	0x81748405, 0xa1548805, 0xe2000005, 0x80841401, 0xd8007482, 0x8204b401,
++	0xc8c00008, 0x17c07c1f, 0x1ac0001f, 0x55aa55aa, 0x10007c1f, 0xf0000000,
++	0xd800760a, 0x17c07c1f, 0xe2e00036, 0x17c07c1f, 0x17c07c1f, 0xe2e0003e,
++	0x1380201f, 0xe2e0003c, 0xd820774a, 0x17c07c1f, 0x1b80001f, 0x20000018,
++	0xe2e0007c, 0x1b80001f, 0x20000003, 0xe2e0005c, 0xe2e0004c, 0xe2e0004d,
++	0xf0000000, 0x17c07c1f, 0xd800782a, 0x17c07c1f, 0xe2e0004f, 0xe2e0006f,
++	0xe2e0002f, 0xd82078ca, 0x17c07c1f, 0xe2e0002e, 0xe2e0003e, 0xe2e00032,
++	0xf0000000, 0x17c07c1f, 0xa1d10407, 0x1b80001f, 0x20000020, 0xf0000000,
++	0x17c07c1f, 0xa1d40407, 0x1391841f, 0xa1d90407, 0xf0000000, 0x17c07c1f,
++	0x1900001f, 0x10006014, 0x1950001f, 0x10006014, 0xa1508405, 0xe1000005,
++	0x1900001f, 0x10006814, 0xe100001f, 0x812ab401, 0xd8007b64, 0x17c07c1f,
++	0x1880001f, 0x10006284, 0x18d0001f, 0x10006284, 0x80f20403, 0xe0800003,
++	0x80f08403, 0xe0800003, 0x1900001f, 0x10006014, 0x1950001f, 0x10006014,
++	0x81708405, 0xe1000005, 0x1900001f, 0x10006b6c, 0xe100001f, 0x81441801,
++	0xd8007fa5, 0x17c07c1f, 0x18c0001f, 0x10001124, 0x1910001f, 0x10001124,
++	0xa1108404, 0xe0c00004, 0x1910001f, 0x10001124, 0x1a00001f, 0x10006604,
++	0xe2200007, 0xf0000000, 0x17c07c1f,
++};
++
++/* MT6735M SPM deep idle PCM code "pcm_deepidle_v0.5.10.2_20150904-slow_dvs" from the same file set (mt_spm_dpidle.c) */
++static const u32 spm_dpidle_fw[937] = {
++	0x81429801, 0xd80001e5, 0x17c07c1f, 0x18c0001f, 0x10001124, 0x1910001f,
++	0x10001124, 0xa1108404, 0xe0c00004, 0x1910001f, 0x10001124, 0x1a00001f,
++	0x10006604, 0xc0c034c0, 0xe2200007, 0x1a00001f, 0x100062c4, 0x1890001f,
++	0x100062c4, 0xa0940402, 0x1b00001f, 0x10000001, 0x1910001f, 0x10006310,
++	0x80c39001, 0xd8200443, 0xe2000002, 0x80c10001, 0x1b00001f, 0xbf7ce7ff,
++	0xd8200443, 0x17c07c1f, 0x1b00001f, 0x7f7ce7ff, 0xf0000000, 0x17c07c1f,
++	0x81429801, 0xd8000665, 0x17c07c1f, 0x18c0001f, 0x10001124, 0x1910001f,
++	0x10001124, 0x81308404, 0xe0c00004, 0x1910001f, 0x10001124, 0x1a00001f,
++	0x10006604, 0xc0c034c0, 0xe2200007, 0x1a00001f, 0x100062c4, 0x1890001f,
++	0x100062c4, 0x80b40402, 0x1b00001f, 0x00801001, 0x1910001f, 0x10006310,
++	0x80c39001, 0xd82008c3, 0xe2000002, 0x80c10001, 0x1b00001f, 0x6ffcf7ff,
++	0xd80008c3, 0x17c07c1f, 0x1b00001f, 0xaffce7ff, 0xf0000000, 0x17c07c1f,
++	0x81459801, 0xd8000a05, 0x17c07c1f, 0x1a00001f, 0x10006604, 0xe2200002,
++	0xc0c034c0, 0x17c07c1f, 0x80328400, 0x80318400, 0xc28033c0, 0x1290041f,
++	0x1b00001f, 0x6ffcf7ff, 0xf0000000, 0x17c07c1f, 0x1b00001f, 0x2f7ce7ff,
++	0x1b80001f, 0x20000004, 0xd8000d6c, 0x17c07c1f, 0xa0128400, 0xc28033c0,
++	0x1290841f, 0x81459801, 0xd8000d25, 0x17c07c1f, 0x1a00001f, 0x10006604,
++	0xe2200005, 0xc0c034c0, 0x17c07c1f, 0x1b00001f, 0x2f7cefff, 0xf0000000,
++	0x17c07c1f, 0x18c0001f, 0x102135cc, 0x1910001f, 0x102135cc, 0x813f8404,
++	0xe0c00004, 0x1910001f, 0x102135cc, 0x81411801, 0xd8000fc5, 0x17c07c1f,
++	0x18c0001f, 0x10006240, 0xe0e00016, 0xe0e0001e, 0xe0e0000e, 0xe0e0000f,
++	0x803e0400, 0x1b80001f, 0x20000222, 0x80380400, 0x1b80001f, 0x20000280,
++	0x803b0400, 0x1b80001f, 0x2000001a, 0x803d0400, 0x1b80001f, 0x20000208,
++	0x80340400, 0x80310400, 0x1b80001f, 0x2000000a, 0x18c0001f, 0x10006240,
++	0xe0e0000d, 0xd80015e5, 0x17c07c1f, 0x1b80001f, 0x20000020, 0x18c0001f,
++	0x102130f0, 0x1910001f, 0x102130f0, 0xa9000004, 0x10000000, 0xe0c00004,
++	0x1b80001f, 0x2000000a, 0x89000004, 0xefffffff, 0xe0c00004, 0x18c0001f,
++	0x102140f4, 0x1910001f, 0x102140f4, 0xa9000004, 0x02000000, 0xe0c00004,
++	0x1b80001f, 0x2000000a, 0x89000004, 0xfdffffff, 0xe0c00004, 0x1910001f,
++	0x102140f4, 0x81fa0407, 0x81f08407, 0xe8208000, 0x10006354, 0x001fdaa3,
++	0xa1d80407, 0xa1de8407, 0xa1df0407, 0xc28033c0, 0x1291041f, 0x1b00001f,
++	0xbf7ce7ff, 0x1950001f, 0x100062c4, 0x80c41401, 0xd8001843, 0x17c07c1f,
++	0x1b00001f, 0xaffce7ff, 0xf0000000, 0x17c07c1f, 0x1b80001f, 0x20000fdf,
++	0x1a50001f, 0x10006608, 0x80c9a401, 0x810ba401, 0x10920c1f, 0xa0979002,
++	0x80ca2401, 0xa0938c02, 0x8080080d, 0xd8201cc2, 0x17c07c1f, 0x81f08407,
++	0xa1d80407, 0xa1de8407, 0xa1df0407, 0x1b00001f, 0x2f7ce7ff, 0x1b80001f,
++	0x20000004, 0xd800226c, 0x17c07c1f, 0x1b00001f, 0xbf7ce7ff, 0x1950001f,
++	0x100062c4, 0x80c41401, 0xd8002263, 0x17c07c1f, 0x1b00001f, 0xaffce7ff,
++	0xd0002260, 0x17c07c1f, 0x81f80407, 0x81fe8407, 0x81ff0407, 0x1880001f,
++	0x10006320, 0xc0c02c00, 0xe080000f, 0xd8001a23, 0x17c07c1f, 0xe080001f,
++	0xa1da0407, 0xa0110400, 0xa0140400, 0xa0180400, 0xa01b0400, 0xa01d0400,
++	0x1b80001f, 0x20000068, 0xa01e0400, 0x1b80001f, 0x20000104, 0x18c0001f,
++	0x102135cc, 0x1910001f, 0x102135cc, 0xa11f8404, 0xe0c00004, 0x81411801,
++	0xd8002105, 0x17c07c1f, 0x18c0001f, 0x10006240, 0xc0c02b40, 0x17c07c1f,
++	0xc28033c0, 0x1291841f, 0x1b00001f, 0x6ffcf7ff, 0x1950001f, 0x100062c4,
++	0x80c41401, 0xd8202263, 0x17c07c1f, 0x1b00001f, 0x7f7ce7ff, 0xf0000000,
++	0x17c07c1f, 0x81441801, 0xd82024c5, 0x17c07c1f, 0x1a00001f, 0x10006604,
++	0xc0c034c0, 0xe2200004, 0xc0c035a0, 0x1093041f, 0xc0c034c0, 0xe2200003,
++	0xc0c035a0, 0x1093041f, 0xc0c034c0, 0xe2200002, 0xc0c035a0, 0x1093041f,
++	0x1a00001f, 0x100062c4, 0x1890001f, 0x100062c4, 0xa0908402, 0xe2000002,
++	0x1b00001f, 0x00801001, 0xf0000000, 0x17c07c1f, 0x1a00001f, 0x100062c4,
++	0x1890001f, 0x100062c4, 0x80b08402, 0xe2000002, 0x81441801, 0xd82028e5,
++	0x17c07c1f, 0x1a00001f, 0x10006604, 0xc0c034c0, 0xe2200003, 0xc0c035a0,
++	0x1093041f, 0xc0c034c0, 0xe2200004, 0xc0c035a0, 0x1093041f, 0xc0c034c0,
++	0xe2200005, 0xc0c035a0, 0x1093041f, 0x1b00001f, 0x00000801, 0xf0000000,
++	0x17c07c1f, 0xe0f07f16, 0x1380201f, 0xe0f07f1e, 0x1380201f, 0xe0f07f0e,
++	0x1b80001f, 0x20000100, 0xe0f07f0c, 0xe0f07f0d, 0xe0f07e0d, 0xe0f07c0d,
++	0xe0f0780d, 0xe0f0700d, 0xf0000000, 0x17c07c1f, 0xe0f07f0d, 0xe0f07f0f,
++	0xe0f07f1e, 0xe0f07f12, 0xf0000000, 0x17c07c1f, 0x1112841f, 0xa1d08407,
++	0xd8202cc4, 0x80eab401, 0xd8002c43, 0x01200404, 0x1a00001f, 0x10006814,
++	0xe2000003, 0xf0000000, 0x17c07c1f, 0xa1d00407, 0x1b80001f, 0x20000100,
++	0x80ea3401, 0x1a00001f, 0x10006814, 0xe2000003, 0xf0000000, 0x17c07c1f,
++	0xd8002f8a, 0x17c07c1f, 0xe2e00036, 0x17c07c1f, 0x17c07c1f, 0xe2e0003e,
++	0x1380201f, 0xe2e0003c, 0xd82030ca, 0x17c07c1f, 0x1b80001f, 0x20000018,
++	0xe2e0007c, 0x1b80001f, 0x20000003, 0xe2e0005c, 0xe2e0004c, 0xe2e0004d,
++	0xf0000000, 0x17c07c1f, 0xa1d10407, 0x1b80001f, 0x20000020, 0xf0000000,
++	0x17c07c1f, 0xa1d40407, 0x1391841f, 0xa1d90407, 0xf0000000, 0x17c07c1f,
++	0xd80032ea, 0x17c07c1f, 0xe2e0004f, 0xe2e0006f, 0xe2e0002f, 0xd820338a,
++	0x17c07c1f, 0xe2e0002e, 0xe2e0003e, 0xe2e00032, 0xf0000000, 0x17c07c1f,
++	0x18c0001f, 0x10006b18, 0x1910001f, 0x10006b18, 0xa1002804, 0xe0c00004,
++	0xf0000000, 0x17c07c1f, 0x18d0001f, 0x10006604, 0x10cf8c1f, 0xd82034c3,
++	0x17c07c1f, 0xf0000000, 0x17c07c1f, 0x81499801, 0xd8203705, 0x17c07c1f,
++	0xd8203c22, 0x17c07c1f, 0x18d0001f, 0x40000000, 0x18d0001f, 0x70000000,
++	0xd8003602, 0x00a00402, 0x814a1801, 0xd8203865, 0x17c07c1f, 0xd8203c22,
++	0x17c07c1f, 0x18d0001f, 0x40000000, 0x18d0001f, 0x80000000, 0xd8003762,
++	0x00a00402, 0x814a9801, 0xd82039c5, 0x17c07c1f, 0xd8203c22, 0x17c07c1f,
++	0x18d0001f, 0x40000000, 0x18d0001f, 0xc0000000, 0xd80038c2, 0x00a00402,
++	0x814c1801, 0xd8203b25, 0x17c07c1f, 0xd8203c22, 0x17c07c1f, 0x18d0001f,
++	0x40000000, 0x18d0001f, 0xa0000000, 0xd8003a22, 0x00a00402, 0xd8203c22,
++	0x17c07c1f, 0x18d0001f, 0x40000000, 0x18d0001f, 0x40000000, 0xd8003b22,
++	0x00a00402, 0xf0000000, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
++	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
++	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
++	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
++	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
++	0x17c07c1f, 0x17c07c1f, 0x1840001f, 0x00000001, 0xa1d48407, 0x1990001f,
++	0x10006b08, 0xe8208000, 0x10006b18, 0x00000000, 0x81441801, 0xd8204565,
++	0x17c07c1f, 0x1910001f, 0x100062c4, 0x80849001, 0x1a00001f, 0x10006b0c,
++	0x1950001f, 0x10006b0c, 0xa1508805, 0xe2000005, 0x18c0001f, 0x2f7ce7ff,
++	0x80809001, 0x81600801, 0xa0d59403, 0xa0d60803, 0xd8004465, 0x17c07c1f,
++	0x80841001, 0x81600801, 0xa0db9403, 0xa0de0803, 0xd8004465, 0x17c07c1f,
++	0x80f60403, 0xe8208000, 0x10006310, 0x0b160c38, 0x13000c1f, 0x1b80001f,
++	0xd00f0000, 0xd00045a0, 0x17c07c1f, 0x1b00001f, 0x2f7ce7ff, 0x81469801,
++	0xd8204705, 0x17c07c1f, 0x1b80001f, 0xd00f0000, 0x8880000c, 0x2f7ce7ff,
++	0xd8006502, 0x17c07c1f, 0xd0004740, 0x17c07c1f, 0x1b80001f, 0x500f0000,
++	0xe8208000, 0x10006354, 0x001fdaa3, 0xc0c03100, 0x81401801, 0xd8004c65,
++	0x17c07c1f, 0x81f60407, 0x18c0001f, 0x10006200, 0xc0c03240, 0x12807c1f,
++	0xe8208000, 0x1000625c, 0x00000001, 0x1b80001f, 0x20000080, 0xc0c03240,
++	0x1280041f, 0x18c0001f, 0x10006208, 0xc0c03240, 0x12807c1f, 0xe8208000,
++	0x10006248, 0x00000000, 0x1b80001f, 0x20000080, 0xc0c03240, 0x1280041f,
++	0x18c0001f, 0x10006290, 0xc0c03240, 0x12807c1f, 0xc0c03240, 0x1280041f,
++	0x18c0001f, 0x100062dc, 0xe0c00001, 0xc28033c0, 0x1292041f, 0x81469801,
++	0xd8004d45, 0x17c07c1f, 0x8880000c, 0x2f7ce7ff, 0xd8006062, 0x17c07c1f,
++	0xc0c031a0, 0x17c07c1f, 0x18c0001f, 0x10006294, 0xe0f07fff, 0xe0e00fff,
++	0xe0e000ff, 0x81449801, 0xd8005065, 0x17c07c1f, 0x1a00001f, 0x10006604,
++	0xe2200006, 0xc0c034c0, 0x17c07c1f, 0x1a00001f, 0x10006604, 0xe2200001,
++	0xc0c034c0, 0x17c07c1f, 0x18c0001f, 0x1000111c, 0x1910001f, 0x10006b14,
++	0xe0c00004, 0xa1d38407, 0xa1d98407, 0xa0108400, 0xa0120400, 0xa0148400,
++	0xa0150400, 0xa0158400, 0xa01b8400, 0xa01c0400, 0xa01c8400, 0xa0188400,
++	0xa0190400, 0xa0198400, 0x81441801, 0xd8205465, 0x17c07c1f, 0x1910001f,
++	0x10006b0c, 0x1a00001f, 0x100062c4, 0x1950001f, 0x100062c4, 0x80809001,
++	0x81748405, 0xa1548805, 0xe2000005, 0x1a00001f, 0x10006b0c, 0x80c51801,
++	0x81308404, 0xa1108c04, 0xe2000004, 0xe8208000, 0x10006310, 0x0b1603f8,
++	0x1950001f, 0x100062c4, 0x80841401, 0x81600801, 0x18c0001f, 0xaf7ce7ff,
++	0xa0de0803, 0xa0db9403, 0x13000c1f, 0x1b80001f, 0x90100000, 0x80c28001,
++	0xc8c00903, 0x17c07c1f, 0x80c10001, 0xc8c00da3, 0x17c07c1f, 0x1a00001f,
++	0x100062c4, 0x1890001f, 0x100062c4, 0xa0908402, 0xe2000002, 0x18d0001f,
++	0x10006284, 0x80810c01, 0xd8205b02, 0x17c07c1f, 0x18d0001f, 0x100062c4,
++	0x80840c01, 0xd8005b02, 0x17c07c1f, 0x18c0001f, 0x10001124, 0x1910001f,
++	0x10001124, 0xa1108404, 0xe0c00004, 0x1910001f, 0x10001124, 0x1a00001f,
++	0x10006604, 0xe2200007, 0x1a00001f, 0x100062c4, 0x1890001f, 0x100062c4,
++	0xa0940402, 0xe2000002, 0x1b00001f, 0x2f7ce7ff, 0x18c0001f, 0x10006294,
++	0xe0e001fe, 0xe0e003fc, 0xe0e007f8, 0xe0e00ff0, 0x1b80001f, 0x20000020,
++	0xe0f07ff0, 0xe0f07f00, 0x81449801, 0xd8005de5, 0x17c07c1f, 0x1a00001f,
++	0x10006604, 0xe2200006, 0xc0c034c0, 0x17c07c1f, 0xe2200000, 0xc0c034c0,
++	0x17c07c1f, 0x80388400, 0x80390400, 0x80398400, 0x1b80001f, 0x20000300,
++	0x803b8400, 0x803c0400, 0x803c8400, 0x1b80001f, 0x20000300, 0x80348400,
++	0x80350400, 0x80358400, 0x1b80001f, 0x20000104, 0x10007c1f, 0x81f38407,
++	0x81f98407, 0x81f90407, 0x81f40407, 0x81401801, 0xd8006505, 0x17c07c1f,
++	0x18c0001f, 0x100062dc, 0xe0c0001f, 0x18c0001f, 0x10006290, 0x1212841f,
++	0xc0c02e80, 0x12807c1f, 0xc0c02e80, 0x1280041f, 0x18c0001f, 0x10006208,
++	0x1212841f, 0xc0c02e80, 0x12807c1f, 0xe8208000, 0x10006248, 0x00000001,
++	0x1b80001f, 0x20000080, 0xc0c02e80, 0x1280041f, 0x18c0001f, 0x10006200,
++	0x1212841f, 0xc0c02e80, 0x12807c1f, 0xe8208000, 0x1000625c, 0x00000000,
++	0x1b80001f, 0x20000080, 0xc0c02e80, 0x1280041f, 0x19c0001f, 0x60415820,
++	0xe8208000, 0x10006310, 0x0b160008, 0xc28033c0, 0x1293841f, 0x18c0001f,
++	0x10006b14, 0xe0c0000c, 0x18c0001f, 0x10006b68, 0x1950001f, 0x100063c0,
++	0xe0c00005, 0x81441801, 0xd8206b05, 0x10c0041f, 0x1910001f, 0x100062c4,
++	0x80849001, 0x1a00001f, 0x10006b0c, 0x1910001f, 0x10006b0c, 0xa0908804,
++	0xe2000002, 0x81441801, 0xd8206b05, 0x10c0041f, 0x1910001f, 0x100062c4,
++	0x80809001, 0x81600801, 0xa0d59403, 0xa0d60803, 0xd8006aa5, 0x17c07c1f,
++	0x80841001, 0x81600801, 0xa0db9403, 0xa0de0803, 0xd8006aa5, 0x17c07c1f,
++	0x80f60403, 0xe8208000, 0x10006310, 0x0b160c38, 0x13000c1f, 0x1b80001f,
++	0x900a0000, 0x88900001, 0x10006814, 0xd8206862, 0x17c07c1f, 0x18d0001f,
++	0x10006b6c, 0x78a00003, 0x0000beef, 0xd8006d22, 0x17c07c1f, 0xc0c06f80,
++	0x17c07c1f, 0xd0006860, 0x17c07c1f, 0x1910001f, 0x10006b0c, 0x1a00001f,
++	0x100062c4, 0x1950001f, 0x100062c4, 0x80809001, 0x81748405, 0xa1548805,
++	0xe2000005, 0x80841401, 0xd8006f02, 0x8204b401, 0xc8c00008, 0x17c07c1f,
++	0x1ac0001f, 0x55aa55aa, 0x10007c1f, 0xf0000000, 0x1900001f, 0x10006014,
++	0x1950001f, 0x10006014, 0xa1508405, 0xe1000005, 0x1900001f, 0x10006814,
++	0xe100001f, 0x812ab401, 0xd80070a4, 0x17c07c1f, 0x1880001f, 0x10006284,
++	0x18d0001f, 0x10006284, 0x80f20403, 0xe0800003, 0x80f08403, 0xe0800003,
++	0x1900001f, 0x10006014, 0x1950001f, 0x10006014, 0x81708405, 0xe1000005,
++	0x1900001f, 0x10006b6c, 0xe100001f, 0x81441801, 0xd80074e5, 0x17c07c1f,
++	0x18c0001f, 0x10001124, 0x1910001f, 0x10001124, 0xa1108404, 0xe0c00004,
++	0x1910001f, 0x10001124, 0x1a00001f, 0x10006604, 0xe2200007, 0xf0000000,
++	0x17c07c1f,
++};
+diff --git a/drivers/cpuidle/tb7304x-spm.c b/drivers/cpuidle/tb7304x-spm.c
+new file mode 100644
+index 000000000..dbde40173
+--- /dev/null
++++ b/drivers/cpuidle/tb7304x-spm.c
+@@ -0,0 +1,1056 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MT6735M SPM deep idle in suspend-to-idle (TB-7304X).
++ *
++ * The stock firmware has no PSCI SYSTEM_SUSPEND, and this kernel can't take CPUs offline, so
++ * suspend is s2idle. This module puts MediaTek's deep idle PCM code (pcm_deepidle_v0.5.10.2, from
++ * the GPL vendor kernel) into the s2idle path of the tb7304x cpuidle driver. CPU0 runs the SPM,
++ * which stops the 26 MHz clock and puts DRAM in self-refresh until a wake source (EINT: power
++ * key, RTC alarm, charger; USB) fires.
++ *
++ * CPU power-down (cpu_pdn, the default): CPUs 1-3 call the firmware's PSCI v0.1 CPU_SUSPEND
++ * (cluster power-down state of the stock DT) and CPU0 cuts their power with the stock SPM
++ * sequence. CPU0 then kicks the PCM code without SPM_CPU_PDN_DIS and enters CPU_SUSPEND itself;
++ * the SPM powers off CPU0 and the cluster. On wake the SPM powers CPU0 back, CPU0 powers CPUs
++ * 1-3, and the firmware warm-boots each core into cpu_resume. With cpu_pdn=0 the CPUs wait in
++ * WFI and stay powered (SPM_CPU_PDN_DIS). The arch counter isn't compensated for the sleep after
++ * a cluster power-down, so the DT marks it arm,no-tick-in-suspend and sleep time comes from
++ * the RTC.
++ *
++ * With the cluster powered down, the PCM code is MediaTek's suspend code (pcm_suspend_v0.5.4.4)
++ * instead of the deep idle code: it lets the 26 MHz crystal and the PMIC sleep (SRCLKENA low),
++ * about 15 mA less. It needs real CPU power-down (it hung 1 in 4-8 with the CPUs in standby).
++ * For each suspend the module also applies the stock PMIC sleep settings (buck sleep voltages
++ * and SRCLKEN control, VTCXO control; about 4-5 mA) and clears the modem's 26 MHz request
++ * route, which stays set with no modem running; both are restored after resume. Applied
++ * from boot on instead, the one boot that had them before CONSYS (Wi-Fi) started failed it.
++ *
++ * Every PWRAP DVFS slot the PCM code can fire is loaded with the PMIC register's current value
++ * (the vendor tables write whole registers and would switch VPROC/VSRAM), so the SPM changes no
++ * voltage. Stage breadcrumbs go to TOPRGU NONRST_REG2, which survives a watchdog reset.
++ */
++#include <linux/module.h>
++#include <linux/io.h>
++#include <linux/dma-mapping.h>
++#include <linux/platform_device.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/regmap.h>
++#include <linux/delay.h>
++#include <linux/cpumask.h>
++#include <linux/cpuidle.h>
++#include <linux/suspend.h>
++#include <asm/barrier.h>
++#include <asm/sysreg.h>
++#include <linux/cpu_pm.h>
++#include <linux/arm-smccc.h>
++#include <linux/spinlock.h>
++#include <linux/log2.h>
++#include <asm/memory.h>
++#include <asm/suspend.h>
++
++#include "tb7304x-spm-fw.h"
++
++#define SPM_PA		0x10006000
++#define PWRAP_PA	0x10001000
++#define RGU_PA		0x10212000
++#define RGU_NONRST2	0x24	/* survives a watchdog reset: stage breadcrumbs */
++
++/* SPM registers */
++#define POWERON_CONFIG_SET	0x000
++#define POWER_ON_VAL0		0x010
++#define POWER_ON_VAL1		0x014
++#define CLK_SETTLE		0x100
++#define DVFS_STA		0x2c4	/* SPM_MFG_ASYNC_PWR_CON, used as Vcore state by the FW */
++#define PCM_CON0		0x310
++#define PCM_CON1		0x314
++#define PCM_IM_PTR		0x318
++#define PCM_IM_LEN		0x31c
++#define PCM_REG_DATA_INI	0x320
++#define PCM_EVENT_VECTOR0	0x340
++#define PCM_MAS_PAUSE_MASK	0x354
++#define PCM_PWR_IO_EN		0x358
++#define PCM_TIMER_VAL		0x35c
++#define PCM_TIMER_OUT		0x360
++#define PCM_REG13_DATA		0x3b4
++#define PCM_FSM_STA		0x3c4
++#define PCM_EVENT_VECTOR4	0x3d0
++#define PCM_SW_INT_CLEAR	0x3e4
++#define CLK_CON			0x400
++#define AP_STANBY_CON		0x608
++#define PWR_STATUS		0x60c
++#define WAKEUP_EVENT_MASK	0x810
++#define CPU_WAKEUP_EVENT	0x814
++#define PCM_WDT_TIMER_VAL	0x824
++#define ISR_MASK		0x900
++#define ISR_STATUS		0x904
++#define ISR_RAW_STA		0x910
++#define WAKEUP_MISC		0x918
++#define SUBSYS_IDLE_STA		0x920
++#define PCM_RESERVE		0xb00
++#define PCM_RESERVE2		0xb04
++#define PCM_FLAGS		0xb08
++#define PCM_SRC_REQ		0xb0c
++#define PCM_RESERVE3		0xb14
++#define PCM_RESERVE4		0xb18
++#define PASR_DPD_0		0xb60
++#define PASR_DPD_2		0xb68
++#define PASR_DPD_3		0xb6c
++#define CA7_WFI0_EN		0xf00
++#define CA15_WFI0_EN		0xf10
++
++#define PROJECT_CODE		0xb16
++#define CFG_KEY			(PROJECT_CODE << 16)
++#define CON0_PCM_KICK		BIT(0)
++#define CON0_IM_KICK		BIT(1)
++#define CON0_IM_SLEEP_DVS	BIT(3)
++#define CON0_PCM_SW_RESET	BIT(15)
++#define CON1_IM_SLAVE		BIT(0)
++#define CON1_MIF_APBEN		BIT(3)
++#define CON1_PCM_TIMER_EN	BIT(5)
++#define CON1_IM_NONRP_EN	BIT(6)
++#define CON1_PCM_WDT_EN		BIT(8)
++#define CON1_PCM_WDT_WAKE_MODE	BIT(9)
++#define CON1_SPM_SRAM_SLP_B	BIT(10)
++#define CON1_SPM_SRAM_ISO_B	BIT(11)
++#define CON1_EVENT_LOCK_EN	BIT(12)
++#define CON1_MD32_APB_INTERNAL_EN BIT(14)
++#define PCM_PWRIO_EN_R0		BIT(0)
++#define PCM_PWRIO_EN_R7		BIT(7)
++#define PCM_RF_SYNC_R0		BIT(16)
++#define PCM_RF_SYNC_R7		BIT(23)
++#define CC_SYSCLK1_EN_0		BIT(2)
++#define CC_SYSCLK1_EN_1		BIT(3)
++#define CC_SYSSETTLE_SEL	BIT(4)
++#define CC_LOCK_INFRA_DCM	BIT(5)
++#define CC_SRCLKENA_MASK_0	BIT(6)
++#define CC_CXO32K_RM_EN_MD1	BIT(9)
++#define CC_CXO32K_RM_EN_MD2	BIT(10)
++#define CC_CLKSQ1_SEL		BIT(12)
++#define CC_MD32_DCM_EN		BIT(18)
++#define ASC_SRCCLKENI_MASK	BIT(25)
++#define ISRM_TWAM		BIT(2)
++#define ISRM_PCM_RETURN		BIT(3)
++#define ISRM_RET_IRQ0		BIT(8)
++#define ISRM_RET_IRQ_AUX	(0x7f << 9)
++#define ISRM_ALL_EXC_TWAM	(ISRM_RET_IRQ_AUX | ISRM_RET_IRQ0 | ISRM_PCM_RETURN)
++#define ISRM_ALL		(ISRM_ALL_EXC_TWAM | ISRM_TWAM)
++#define ISRC_ALL_EXC_TWAM	BIT(3)
++#define ISRC_ALL		(BIT(3) | BIT(2))
++#define PCM_SW_INT_ALL		0xff
++#define WAKE_MISC_PCM_TIMER	BIT(17)
++#define PCM_FSM_STA_DEF		0x48490
++#define PCM_WDT_TIMEOUT		(30 * 32768)
++#define PCM_TIMER_MAX		(0xffffffff - PCM_WDT_TIMEOUT)
++#define SPM_SYSCLK_SETTLE	99
++
++/* PCM flags (PCM_FLAGS / RESERVE4) */
++#define F_CPU_PDN_DIS		BIT(0)
++#define F_INFRA_PDN_DIS		BIT(1)
++#define F_DDRPHY_PDN_DIS	BIT(2)
++#define F_PASR_DIS		BIT(4)
++#define F_MD_VRF18_DIS		BIT(5)
++#define F_CPU_DVS_DIS		BIT(9)
++#define F_IFRA_MD_PDN_DIS	BIT(10)
++#define F_VCORE_DVS_EVENT_DIS	BIT(11)
++#define F_DISABLE_ATF_ABORT	BIT(13)
++
++#define EVENT_VEC(ev, resume, imme, pc) \
++	(((pc) << 16) | (!!(imme) << 6) | (!!(resume) << 5) | ((ev) & 0x1f))
++
++
++static const u32 event_vec[8] = {
++	EVENT_VEC(23, 1, 0, 0),		/* MD_VRF18_WAKEUP */
++	EVENT_VEC(28, 1, 0, 36),	/* MD_VRF18_SLEEP */
++	EVENT_VEC(11, 1, 0, 72),	/* 26M_WAKEUP */
++	EVENT_VEC(12, 1, 0, 88),	/* 26M_SLEEP */
++	EVENT_VEC(30, 1, 0, 109),	/* APSRC_WAKEUP */
++	EVENT_VEC(31, 1, 0, 196),	/* APSRC_SLEEP */
++	EVENT_VEC(11, 1, 0, 277),	/* VCORE_HIGH */
++	EVENT_VEC(12, 1, 0, 304),	/* VCORE_LOW */
++};
++
++static const u32 event_vec_suspend[8] = {
++	EVENT_VEC(23, 1, 0, 0),		/* MD_VRF18_WAKEUP */
++	EVENT_VEC(28, 1, 0, 36),	/* MD_VRF18_SLEEP */
++	EVENT_VEC(11, 1, 0, 72),	/* 26M_WAKEUP */
++	EVENT_VEC(12, 1, 0, 106),	/* 26M_SLEEP */
++	EVENT_VEC(30, 1, 0, 161),	/* APSRC_WAKEUP */
++	EVENT_VEC(31, 1, 0, 244),	/* APSRC_SLEEP */
++	EVENT_VEC(11, 1, 0, 432),	/* VCORE_HIGH */
++	EVENT_VEC(12, 1, 0, 459),	/* VCORE_LOW */
++};
++
++/* PWRAP DVFS slots (MT6735M map) */
++#define PWRAP_DVFS_ADR(i)	(0xe8 + 8 * (i))
++#define PWRAP_DVFS_WDATA(i)	(0xec + 8 * (i))
++#define NR_SLOTS		16
++#define NR_SP_SLOTS		10
++/* PMIC registers named by the vendor suspend phase table */
++#define PMIC_VPROC_CON9		0x486	/* VPROC_EN bit 0 */
++#define PMIC_VCORE1_CON12	0x618	/* VCORE1_VOSEL_ON */
++#define PMIC_LDO_VSRAM_CON0	0xa40	/* RG_VSRAM_EN bit 1 */
++#define PMIC_VRF18_0_CON0	0xa08	/* RG_VRF18_0_EN bit 1 */
++#define VCORE_1V15		88
++#define VCORE_1V05		72
++
++static uint pcm_flags = F_CPU_PDN_DIS | F_INFRA_PDN_DIS | F_DDRPHY_PDN_DIS | F_PASR_DIS |
++			F_MD_VRF18_DIS | F_CPU_DVS_DIS | F_IFRA_MD_PDN_DIS |
++			F_VCORE_DVS_EVENT_DIS | F_DISABLE_ATF_ABORT;
++module_param(pcm_flags, uint, 0644);
++static bool cpu_pdn = true;	/* power CPUs and the cluster down in suspend */
++module_param(cpu_pdn, bool, 0644);
++static bool suspend_fw = true;	/* cluster path: suspend PCM code (crystal and PMIC sleep) */
++module_param(suspend_fw, bool, 0644);
++static uint n_susp;
++module_param(n_susp, uint, 0444);
++static u32 cur_flags;
++static bool enable = true;	/* false: plain WFI in s2idle, as before */
++module_param(enable, bool, 0644);
++#define WAKE_SRC_KP		BIT(2)
++#define WAKE_SRC_EINT		BIT(5)
++#define WAKE_SRC_CONN_WDT	BIT(6)
++#define WAKE_SRC_USB_CD		BIT(14)
++#define WAKE_SRC_USB_PDN	BIT(15)
++static uint wake_src = WAKE_SRC_KP | WAKE_SRC_EINT | WAKE_SRC_CONN_WDT | WAKE_SRC_USB_CD | WAKE_SRC_USB_PDN;
++module_param(wake_src, uint, 0644);
++
++/* statistics, read-only */
++static uint n_spm, n_plain, n_no_return, last_r12, last_dbg, last_ret_us, last_r13;
++module_param(n_spm, uint, 0444);
++module_param(n_plain, uint, 0444);
++module_param(n_no_return, uint, 0444);
++module_param(last_r12, uint, 0444);
++module_param(last_dbg, uint, 0444);
++module_param(last_ret_us, uint, 0444);
++module_param(last_r13, uint, 0444);
++
++static void __iomem *spm, *pwrap, *rgu;
++static u32 seq;
++#define CRUMB(stage) do { writel((seq << 8) | (stage), rgu + RGU_NONRST2); mb(); } while (0)
++static struct platform_device *pdev;
++static struct regmap *pmic;
++static u32 *fw;
++static dma_addr_t fw_pa;
++
++static inline u32 rd(u32 o) { return readl(spm + o); }
++static inline void wr(u32 o, u32 v) { writel(v, spm + o); mb(); }
++
++/* spm_register_init() of the vendor driver, minus the parts for modules we don't have */
++static void spm_one_time_init(void)
++{
++	wr(POWERON_CONFIG_SET, CFG_KEY | 1);
++	wr(POWER_ON_VAL0, 0);
++	wr(POWER_ON_VAL1, 0x60015830);
++	wr(PCM_PWR_IO_EN, 0);
++	wr(DVFS_STA, BIT(9) | BIT(1));	/* HPM_REQ_STA | VCORE_STA_1: Vcore 1.15 V */
++	wr(PCM_CON0, CFG_KEY | CON0_PCM_SW_RESET);
++	wr(PCM_CON0, CFG_KEY);
++	wr(PCM_CON0, CFG_KEY | CON0_IM_SLEEP_DVS);
++	wr(PCM_CON1, CFG_KEY | CON1_EVENT_LOCK_EN | CON1_SPM_SRAM_ISO_B | CON1_SPM_SRAM_SLP_B |
++	   CON1_MIF_APBEN);
++	wr(PCM_IM_PTR, 0);
++	wr(PCM_IM_LEN, 0);
++	wr(CLK_CON, rd(CLK_CON) | CC_SRCLKENA_MASK_0 | CC_SYSCLK1_EN_0 | CC_SYSCLK1_EN_1 |
++	   CC_CLKSQ1_SEL | CC_CXO32K_RM_EN_MD2 | CC_CXO32K_RM_EN_MD1 | CC_MD32_DCM_EN);
++	wr(PCM_SRC_REQ, BIT(2) | BIT(3) | BIT(4) | BIT(5));
++	wr(AP_STANBY_CON, rd(AP_STANBY_CON) | ASC_SRCCLKENI_MASK);
++	wr(PCM_RESERVE2, rd(PCM_RESERVE2) | BIT(4));	/* hw code 0x335 */
++	wr(ISR_MASK, ISRM_ALL);
++	wr(ISR_STATUS, ISRC_ALL);
++	wr(PCM_SW_INT_CLEAR, PCM_SW_INT_ALL);
++}
++
++static int pcm_reset_and_fetch(bool s)
++{
++	const u32 *code = s ? spm_suspend_fw : spm_dpidle_fw;
++	const u32 *ev = s ? event_vec_suspend : event_vec;
++	u32 con1, ptr = (u32)fw_pa, con0;
++	u32 len = (s ? ARRAY_SIZE(spm_suspend_fw) : ARRAY_SIZE(spm_dpidle_fw)) - 1;
++	int i;
++
++	for (i = 0; i <= len; i++)
++		fw[i] = code[i];
++	wmb();
++
++	wr(PCM_CON0, CFG_KEY | CON0_PCM_SW_RESET);
++	wr(PCM_CON0, CFG_KEY);
++	if ((rd(PCM_FSM_STA) & 0x3fffff) != PCM_FSM_STA_DEF)
++		return -EIO;
++	wr(PCM_CON0, CFG_KEY | CON0_IM_SLEEP_DVS);
++	con1 = rd(PCM_CON1) & (CON1_PCM_WDT_WAKE_MODE | CON1_PCM_WDT_EN);
++	wr(PCM_CON1, con1 | CFG_KEY | CON1_EVENT_LOCK_EN | CON1_SPM_SRAM_ISO_B |
++	   CON1_SPM_SRAM_SLP_B | CON1_IM_NONRP_EN | CON1_MIF_APBEN | CON1_MD32_APB_INTERNAL_EN);
++
++	/* tell IM where the code is, kick it to fetch */
++	wr(PCM_IM_PTR, ptr);
++	wr(PCM_IM_LEN, len);
++	con0 = rd(PCM_CON0) & ~(CON0_IM_KICK | CON0_PCM_KICK);
++	wr(PCM_CON0, con0 | CFG_KEY | CON0_IM_KICK);
++	wr(PCM_CON0, con0 | CFG_KEY);
++
++	/* r0 <- POWER_ON_VAL0, r7 <- POWER_ON_VAL1 */
++	wr(PCM_REG_DATA_INI, rd(POWER_ON_VAL0));
++	wr(PCM_PWR_IO_EN, PCM_RF_SYNC_R0);
++	wr(PCM_PWR_IO_EN, 0);
++	wr(PCM_REG_DATA_INI, rd(POWER_ON_VAL1));
++	wr(PCM_PWR_IO_EN, PCM_RF_SYNC_R7);
++	wr(PCM_PWR_IO_EN, 0);
++
++	for (i = 0; i < 4; i++) {
++		wr(PCM_EVENT_VECTOR0 + 4 * i, ev[i]);
++		wr(PCM_EVENT_VECTOR4 + 4 * i, ev[4 + i]);
++	}
++	return 0;
++}
++
++static void pcm_reset_idle(void)
++{
++	wr(PCM_PWR_IO_EN, 0);
++	wr(PCM_CON0, CFG_KEY | CON0_PCM_SW_RESET);
++	wr(PCM_CON0, CFG_KEY);
++	wr(PCM_CON0, CFG_KEY | CON0_IM_SLEEP_DVS);
++}
++
++/* ---- s2idle ---- */
++
++struct slot { u16 adr, wdata; };
++
++static struct {
++	bool slots_ok;
++	struct slot sp[NR_SP_SLOTS];	/* deep idle phase order */
++	struct slot ss[NR_SP_SLOTS];	/* suspend phase order */
++	u32 saved_slots[2 * NR_SLOTS];
++	u32 reserve3;
++	u32 no_return;
++	u32 r12, fsm, raw_sta, wake_misc, timer_out, r13, idle_sta, debug_flag, event_reg, isr, assert_pc;
++} sl;
++
++static void set_power_control(void)
++{
++	u32 v = rd(AP_STANBY_CON) & ASC_SRCCLKENI_MASK;
++
++	/* vendor dpidle_ctrl; MD1/MD2 masked too (no modem runs) */
++	v |= BIT(29);			/* md_vrf18 request honoured */
++	v |= BIT(23);			/* CONSYS requests honoured */
++	v |= BIT(21);			/* MD32 request honoured (no MD32 here) */
++	v |= BIT(18);			/* GCE request honoured; MFG and display masked */
++	v |= BIT(4);			/* WFI_OP_AND: all four CPUs in WFI */
++	wr(AP_STANBY_CON, v);
++	wr(PCM_SRC_REQ, BIT(8) | BIT(7) | BIT(5) | BIT(4) | BIT(3) | BIT(2));
++	wr(PASR_DPD_2, 0);
++	for (v = 0; v < 4; v++) {
++		wr(CA15_WFI0_EN + 4 * v, 1);
++		wr(CA7_WFI0_EN + 4 * v, 1);
++	}
++}
++
++static void set_wakeup_event(void)
++{
++	wr(PCM_TIMER_VAL, PCM_TIMER_MAX);	/* no timed wake: only real wake sources */
++	wr(PCM_CON1, rd(PCM_CON1) | CFG_KEY | CON1_PCM_TIMER_EN);
++	wr(WAKEUP_EVENT_MASK, ~wake_src);
++	wr(ISR_MASK, (rd(ISR_MASK) & ISRM_TWAM) | ISRM_RET_IRQ_AUX);
++}
++
++static void load_slots(bool s)
++{
++	const struct slot *t = s ? sl.ss : sl.sp;
++	int i;
++
++	for (i = 0; i < NR_SLOTS; i++) {
++		sl.saved_slots[2 * i] = readl(pwrap + PWRAP_DVFS_ADR(i));
++		sl.saved_slots[2 * i + 1] = readl(pwrap + PWRAP_DVFS_WDATA(i));
++	}
++	for (i = 0; i < NR_SP_SLOTS; i++) {
++		writel(t[i].adr, pwrap + PWRAP_DVFS_ADR(i));
++		writel(t[i].wdata, pwrap + PWRAP_DVFS_WDATA(i));
++	}
++	mb();
++	wr(PASR_DPD_3, (readl(pwrap + PWRAP_DVFS_WDATA(3)) << 16) | readl(pwrap + PWRAP_DVFS_WDATA(2)));
++}
++
++static void restore_slots(void)
++{
++	int i;
++
++	for (i = 0; i < NR_SLOTS; i++) {
++		writel(sl.saved_slots[2 * i], pwrap + PWRAP_DVFS_ADR(i));
++		writel(sl.saved_slots[2 * i + 1], pwrap + PWRAP_DVFS_WDATA(i));
++	}
++	mb();
++}
++
++static void kick_pcm(void)
++{
++	u32 con1, con0;
++
++	/* sysclk settle */
++	wr(CLK_CON, rd(CLK_CON) | CC_SYSSETTLE_SEL);
++	wr(CLK_SETTLE, 0);
++	wr(CLK_SETTLE, SPM_SYSCLK_SETTLE - rd(CLK_SETTLE));
++
++	/* PCM WDT in normal mode */
++	con1 = rd(PCM_CON1) & ~(CON1_PCM_WDT_WAKE_MODE | CON1_PCM_WDT_EN);
++	wr(PCM_CON1, CFG_KEY | con1);
++	if (rd(PCM_TIMER_VAL) > PCM_TIMER_MAX)
++		wr(PCM_TIMER_VAL, PCM_TIMER_MAX);
++	wr(PCM_WDT_TIMER_VAL, rd(PCM_TIMER_VAL) + PCM_WDT_TIMEOUT);
++	wr(PCM_CON1, con1 | CFG_KEY | CON1_PCM_WDT_EN);
++	wr(PASR_DPD_0, 0);
++
++	wr(PCM_MAS_PAUSE_MASK, 0xffffffff);
++	wr(PCM_REG_DATA_INI, 0);
++	wr(PCM_FLAGS, cur_flags);
++	wr(PCM_RESERVE, 0);
++	wr(CLK_CON, rd(CLK_CON) | CC_LOCK_INFRA_DCM);
++	wr(PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
++	con0 = rd(PCM_CON0) & ~(CON0_IM_KICK | CON0_PCM_KICK);
++	wr(PCM_CON0, con0 | CFG_KEY | CON0_PCM_KICK);
++	wr(PCM_CON0, con0 | CFG_KEY);
++}
++
++static void get_status_and_clean(void)
++{
++	sl.fsm = rd(PCM_FSM_STA);
++	sl.assert_pc = rd(PCM_REG_DATA_INI);
++	sl.r12 = rd(PCM_RESERVE3);
++	sl.raw_sta = rd(ISR_RAW_STA);
++	sl.wake_misc = rd(WAKEUP_MISC);
++	sl.timer_out = rd(PCM_TIMER_OUT);
++	sl.r13 = rd(PCM_REG13_DATA);
++	sl.idle_sta = rd(SUBSYS_IDLE_STA);
++	sl.debug_flag = rd(PCM_RESERVE4);
++	sl.event_reg = rd(PASR_DPD_2);
++	sl.isr = rd(ISR_STATUS);
++
++	wr(PCM_CON1, CFG_KEY | (rd(PCM_CON1) & ~CON1_PCM_WDT_EN));
++	wr(PCM_PWR_IO_EN, 0);
++	wr(CPU_WAKEUP_EVENT, 0);
++	wr(PCM_CON1, CFG_KEY | (rd(PCM_CON1) & ~CON1_PCM_TIMER_EN));
++	wr(WAKEUP_EVENT_MASK, ~0);
++	wr(ISR_MASK, rd(ISR_MASK) | ISRM_ALL_EXC_TWAM);
++	wr(ISR_STATUS, ISRC_ALL_EXC_TWAM);
++	wr(PCM_SW_INT_CLEAR, PCM_SW_INT_ALL);
++	wr(CLK_CON, rd(CLK_CON) & ~CC_LOCK_INFRA_DCM);
++}
++
++
++static atomic_t parked = ATOMIC_INIT(0);
++static int (*orig_enter_s2idle)(struct cpuidle_device *, struct cpuidle_driver *, int);
++static struct cpuidle_state *hooked;
++
++/* ---- CPU and cluster power-down ---- */
++#define PSCI_0_1_CPU_SUSPEND	0x84000001
++#define PSTATE_CLUSTER_PDN	0x1010000	/* stock DT cluster-sleep-0: power-down, affinity 1 */
++#define SLEEP_TIMER_STA		0x720		/* bits 16-19: CPU0-3 STANDBYWFI */
++#define PWR_STATUS_2ND		0x610
++#define GICD_PA			0x10221000
++#define GICD_SGIR		0xf00
++#define P_RST_B			BIT(0)
++#define P_ISO			BIT(1)
++#define P_ON			BIT(2)
++#define P_ON_2ND		BIT(3)
++#define P_CLK_DIS		BIT(4)
++#define P_SRAM_CKISO		BIT(5)
++#define P_SRAM_ISOINT_B		BIT(6)
++#define P_L1_PDN		BIT(0)
++#define P_L1_PDN_ACK		BIT(8)
++/* SPM_CA7_CPUn_PWR_CON, _L1_PDN, PWR_STATUS bit, STANDBYWFI bit (stock kernel) */
++static const struct { u16 con, pdn; u8 sta, wfi; } pcpu[4] = {
++	[1] = { 0x218, 0x264, 12, 17 },
++	[2] = { 0x21c, 0x26c, 11, 18 },
++	[3] = { 0x220, 0x274, 10, 19 },
++};
++static uint n_pdn, n_pdn_fail, n_cl, n_cl_fail;
++module_param(n_pdn, uint, 0444);
++module_param(n_pdn_fail, uint, 0444);
++module_param(n_cl, uint, 0444);
++module_param(n_cl_fail, uint, 0444);
++static void __iomem *gicd;
++static DEFINE_RAW_SPINLOCK(pdn_lock);
++static bool pdn_open;		/* CPU0 accepts power-down requests */
++static int committed[4];	/* secondary on its way to CPU_SUSPEND (it clears this after resume) */
++static int offreq[4];		/* secondary reached the CPU_SUSPEND call */
++static int pdown[4];		/* 1: CPU0 cut its power, 2: it never reached WFI */
++
++/* ktime is frozen in s2idle: poll on the arch counter (13 MHz) */
++#define cnt_poll(addr, v, cond, us) ({					\
++	u64 __t = read_sysreg(cntpct_el0);				\
++	int __r = 0;							\
++	for (;;) {							\
++		(v) = readl(addr);					\
++		if (cond)						\
++			break;						\
++		if (read_sysreg(cntpct_el0) - __t > 13ULL * (us)) {	\
++			(v) = readl(addr);				\
++			__r = (cond) ? 0 : -ETIMEDOUT;			\
++			break;						\
++		}							\
++		cpu_relax();						\
++	}								\
++	__r; })
++
++/* clean+invalidate data cache levels [0, last) by set/way */
++static void dcache_clean_inv_sw(u32 last)
++{
++	u64 clidr = read_sysreg(clidr_el1);
++	u32 loc = (clidr >> 24) & 7, lvl;
++
++	for (lvl = 0; lvl < min(loc, last); lvl++) {
++		u32 ctype = (clidr >> (lvl * 3)) & 7, sets, ways, lshift, wshift, w, st;
++		u64 ccsidr;
++
++		if (ctype < 2)
++			continue;
++		write_sysreg(lvl << 1, csselr_el1);
++		isb();
++		ccsidr = read_sysreg(ccsidr_el1);
++		sets = ((ccsidr >> 13) & 0x7fff) + 1;
++		ways = ((ccsidr >> 3) & 0x3ff) + 1;
++		lshift = (ccsidr & 7) + 4;
++		wshift = ways > 1 ? 32 - ilog2(ways) : 0;
++		for (w = 0; w < ways; w++)
++			for (st = 0; st < sets; st++)
++				asm volatile("dc cisw, %0" :: "r"(((u64)w << wshift) |
++						((u64)st << lshift) | (lvl << 1)) : "memory");
++	}
++	dsb(sy);
++	isb();
++}
++
++static unsigned long psci_suspend(void)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(PSCI_0_1_CPU_SUSPEND, PSTATE_CLUSTER_PDN, __pa_symbol(cpu_resume),
++		      0, 0, 0, 0, 0, &res);
++	return res.a0;
++}
++
++static int sec_finisher(unsigned long cpu)
++{
++	dcache_clean_inv_sw(1);		/* L1; the cluster (L2) stays up until CPU0 goes */
++	WRITE_ONCE(offreq[cpu], 1);
++	dsb(sy);
++	psci_suspend();			/* returns only if the firmware refused */
++	WRITE_ONCE(offreq[cpu], 0);
++	return 1;
++}
++
++static void secondary_pdn(int cpu)
++{
++	int ret = -1;
++
++	if (!cpu_pm_enter()) {
++		ret = cpu_suspend(cpu, sec_finisher);
++		WRITE_ONCE(offreq[cpu], 0);
++		cpu_pm_exit();
++	}
++	if (ret)
++		n_pdn_fail++;
++	smp_store_release(&committed[cpu], 0);
++}
++
++/* stock spm_mtcmos_ctrl_cpuN(STA_POWER_DOWN), once the core is in WFI */
++static int pdn_down(int c)
++{
++	void __iomem *con = spm + pcpu[c].con, *pdn = spm + pcpu[c].pdn;
++	u32 v;
++
++	if (cnt_poll(spm + SLEEP_TIMER_STA, v, v & BIT(pcpu[c].wfi), 5000))
++		return -ETIMEDOUT;
++	wr(POWERON_CONFIG_SET, CFG_KEY | 1);
++	writel(readl(con) | P_ISO, con);
++	writel(readl(con) | P_SRAM_CKISO, con);
++	writel(readl(con) & ~P_SRAM_ISOINT_B, con);
++	writel(readl(pdn) | P_L1_PDN, pdn);
++	if (cnt_poll(pdn, v, v & P_L1_PDN_ACK, 5000))
++		return -EIO;
++	writel(readl(con) & ~P_RST_B, con);
++	writel(readl(con) | P_CLK_DIS, con);
++	writel(readl(con) & ~P_ON, con);
++	writel(readl(con) & ~P_ON_2ND, con);
++	if (cnt_poll(spm + PWR_STATUS, v, !(v & BIT(pcpu[c].sta)), 5000) ||
++	    cnt_poll(spm + PWR_STATUS_2ND, v, !(v & BIT(pcpu[c].sta)), 5000))
++		return -EBUSY;
++	return 0;
++}
++
++/* stock power-up (as in smp_mt6735.c); the firmware warm-boots the core into cpu_resume */
++static int pdn_up(int c)
++{
++	void __iomem *con = spm + pcpu[c].con, *pdn = spm + pcpu[c].pdn;
++	u32 v;
++
++	wr(POWERON_CONFIG_SET, CFG_KEY | 1);
++	writel(readl(con) | P_ON, con);
++	udelay(1);
++	writel(readl(con) | P_ON_2ND, con);
++	if (cnt_poll(spm + PWR_STATUS, v, v & BIT(pcpu[c].sta), 10000) ||
++	    cnt_poll(spm + PWR_STATUS_2ND, v, v & BIT(pcpu[c].sta), 10000))
++		return -ETIMEDOUT;
++	writel(readl(con) & ~P_ISO, con);
++	writel(readl(pdn) & ~P_L1_PDN, pdn);
++	if (cnt_poll(pdn, v, !(v & P_L1_PDN_ACK), 10000))
++		return -EIO;
++	udelay(1);
++	writel(readl(con) | P_SRAM_ISOINT_B, con);
++	writel(readl(con) & ~P_SRAM_CKISO, con);
++	writel(readl(con) & ~P_CLK_DIS, con);
++	writel(readl(con) | P_RST_B, con);
++	return 0;
++}
++
++static void pdn_all_down(void)
++{
++	int c;
++	u64 t;
++
++	for (c = 1; c < 4; c++) {
++		if (!READ_ONCE(committed[c]) || pdown[c])
++			continue;
++		t = read_sysreg(cntpct_el0);
++		while (!READ_ONCE(offreq[c]) && READ_ONCE(committed[c]) &&
++		       read_sysreg(cntpct_el0) - t < 13000 * 20)
++			cpu_relax();
++		if (!READ_ONCE(offreq[c]))
++			continue;	/* refused: it comes back by itself */
++		pdown[c] = pdn_down(c) ? 2 : 1;
++	}
++}
++
++/* a core didn't come back: there is no recovering the kernel. Reset in 2 s by the watchdog,
++ * leaving (c, PWR_CON, EDPRSR) in NONRST2 and the core's PC (EDPCSR[31:0]) in NONRST. */
++static void __noreturn pdn_fatal(int c)
++{
++	void __iomem *dbg = ioremap(0x10810000 + c * 0x100000, SZ_4K);
++	u32 prsr = 0, pc = 0;
++
++	if (dbg && (rd(PWR_STATUS) & BIT(pcpu[c].sta))) {
++		prsr = readl(dbg + 0x314);
++		pc = readl(dbg + 0xa0);
++	}
++	writel(pc, rgu + 0x20);
++	writel(0xa0 | c | ((prsr & 0xff) << 8) | ((readl(spm + pcpu[c].con) & 0x7f) << 24),
++	       rgu + RGU_NONRST2);
++	writel((128 << 5) | 0x8, rgu + 0x04);		/* WDT_LENGTH 2 s */
++	writel(0x1971, rgu + 0x08);			/* WDT_RST reload */
++	writel(0x22000000 | BIT(2) | BIT(0), rgu + 0x00);	/* WDT_MODE: EXRST, EN */
++	mb();
++	for (;;)
++		cpu_relax();
++}
++
++static void pdn_all_up(void)
++{
++	int c;
++	u64 t;
++
++	for (c = 1; c < 4; c++) {
++		if (!pdown[c])
++			continue;
++		if (pdown[c] == 1)
++			pdn_up(c);
++		/* pdown 2: never reached WFI, so it wasn't cut and must come back on its own */
++		t = read_sysreg(cntpct_el0);
++		while (READ_ONCE(committed[c]) && read_sysreg(cntpct_el0) - t < 13000 * 100)
++			cpu_relax();
++		if (READ_ONCE(committed[c]))
++			pdn_fatal(c);
++		if (pdown[c] == 1)
++			n_pdn++;
++		pdown[c] = 0;
++	}
++}
++
++static bool cl_ready(void)
++{
++	int c;
++
++	for (c = 1; c < 4; c++)
++		if (pdown[c] != 1)
++			return false;
++	return true;
++}
++
++static int cl_finisher(unsigned long unused)
++{
++	dcache_clean_inv_sw(7);		/* all levels: the SPM cuts the cluster */
++	CRUMB(0x16);
++	psci_suspend();
++	CRUMB(0x17);
++	return 1;
++}
++
++/* CPU0 with the PCM kicked and CPU PDN on: never a plain WFI (the SPM would cut CPU0 unsaved) */
++static int cl_enter(void)
++{
++	int ret;
++
++	if (cpu_pm_enter())
++		return -1;
++	if (cpu_cluster_pm_enter()) {
++		cpu_pm_exit();
++		return -2;
++	}
++	CRUMB(0x15);
++	ret = cpu_suspend(0, cl_finisher);
++	cpu_cluster_pm_exit();
++	cpu_pm_exit();
++	return ret;
++}
++
++static void spm_deep_sleep(void)
++{
++	bool cl = READ_ONCE(cpu_pdn) && cl_ready();
++	bool s = cl && READ_ONCE(suspend_fw);
++	u64 t;
++
++	seq++;
++	CRUMB(1);
++	if (pcm_reset_and_fetch(s)) {
++		n_plain++;
++		if (!cl) {
++			dsb(sy);
++			wfi();
++		}
++		return;
++	}
++	set_power_control();
++	set_wakeup_event();
++	load_slots(s);
++	if (!s)
++		wr(PCM_RESERVE3, sl.reserve3);	/* deep idle code: VSRAM offset/delta */
++	cur_flags = cl ? (pcm_flags & ~F_CPU_PDN_DIS) : pcm_flags;
++	if (s)
++		n_susp++;
++	kick_pcm();
++	CRUMB(s ? 0x32 : cl ? 0x12 : 2);
++
++	if (cl) {
++		if (cl_enter())
++			n_cl_fail++;	/* the PCM is released below through CPU_WAKEUP_EVENT */
++		else
++			n_cl++;
++	} else {
++		dsb(sy);
++		wfi();		/* a wake-source interrupt, after the SPM brought the clocks back */
++	}
++	CRUMB(3);
++
++	t = read_sysreg(cntpct_el0);
++	if (!(rd(ISR_STATUS) & ISRM_PCM_RETURN))
++		wr(CPU_WAKEUP_EVENT, 1);
++	sl.no_return = 0;
++	while (!(rd(ISR_STATUS) & ISRM_PCM_RETURN)) {
++		if (read_sysreg(cntpct_el0) - t > 13000 * 200) {
++			sl.no_return = 1;
++			break;
++		}
++		cpu_relax();
++	}
++	last_ret_us = (read_sysreg(cntpct_el0) - t) / 13;
++	get_status_and_clean();
++	restore_slots();
++	if (sl.no_return) {
++		pcm_reset_idle();
++		n_no_return++;
++	}
++	last_r12 = sl.r12;
++	last_dbg = sl.debug_flag;
++	last_r13 = sl.r13;
++	n_spm++;
++	CRUMB(4);
++}
++
++static int spm_enter_s2idle(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
++{
++	bool pdn_on;
++	u64 t0;
++	int c;
++
++	if (dev->cpu != 0) {
++		bool go = false;
++
++		if (dev->cpu < 4) {
++			raw_spin_lock(&pdn_lock);
++			go = pdn_open;
++			if (go)
++				committed[dev->cpu] = 1;
++			raw_spin_unlock(&pdn_lock);
++		}
++		atomic_inc(&parked);
++		if (go) {
++			secondary_pdn(dev->cpu);
++		} else {
++			dsb(sy);
++			wfi();
++		}
++		atomic_dec(&parked);
++		return 0;
++	}
++	if (!READ_ONCE(enable) || !sl.slots_ok) {
++		dsb(sy);
++		wfi();
++		return 0;
++	}
++
++	pdn_on = READ_ONCE(cpu_pdn);
++	if (pdn_on) {
++		u32 mask = 0;
++
++		raw_spin_lock(&pdn_lock);
++		pdn_open = true;
++		for (c = 1; c < 4; c++)
++			if (!committed[c] && cpu_online(c))
++				mask |= BIT(c);
++		raw_spin_unlock(&pdn_lock);
++		/* SGI0 (reschedule): cores already parked in WFI re-enter s2idle and commit */
++		if (mask)
++			writel(mask << 16, gicd + GICD_SGIR);
++		t0 = read_sysreg(cntpct_el0);
++		while (!(READ_ONCE(committed[1]) && READ_ONCE(committed[2]) &&
++			 READ_ONCE(committed[3])) && read_sysreg(cntpct_el0) - t0 < 13000 * 20)
++			cpu_relax();
++	}
++
++	/* the PCM waits for all four CPUs (WFI or powered off) */
++	t0 = read_sysreg(cntpct_el0);
++	while (atomic_read(&parked) < num_online_cpus() - 1 &&
++	       read_sysreg(cntpct_el0) - t0 < 13000 * 50)
++		cpu_relax();
++	if (pdn_on)
++		pdn_all_down();
++	if (atomic_read(&parked) < num_online_cpus() - 1) {
++		n_plain++;
++		dsb(sy);
++		wfi();
++	} else {
++		udelay(20);
++		spm_deep_sleep();
++	}
++	if (!pdn_on)
++		return 0;
++
++	/* close the window first, or returning cores commit again (livelock) */
++	raw_spin_lock(&pdn_lock);
++	pdn_open = false;
++	raw_spin_unlock(&pdn_lock);
++	for (;;) {
++		int any = 0;
++
++		pdn_all_up();
++		for (c = 1; c < 4; c++)
++			any |= READ_ONCE(committed[c]);
++		if (!any)
++			break;
++		pdn_all_down();	/* committed after the first pdn_all_down() */
++	}
++	return 0;
++}
++
++static int pmic_rd(u32 reg, u32 *v)
++{
++	return regmap_read(pmic, reg, v);
++}
++
++/*
++ * Sleep parts of the vendor PMIC_INIT_SETTING_V1 (MT6328, stock matches them): SRCLKEN_IN0/1 in
++ * hardware mode, VPROC/VCORE1 sleep voltage 0.85 V with VSLEEP_EN and SRCLKEN control, VTCXO
++ * control. They only act while SRCLKENA is low, i.e. in the suspend PCM code's sleep.
++ */
++static const struct { u16 reg, mask, val; } pmic_sleep[] = {
++	{ 0x204, 0x0030, 0x0030 },
++	{ 0x4d8, 0xffff, 0x8491 }, { 0x4de, 0x007f, 0x0028 }, { 0x4e8, 0x0103, 0x0103 },
++	{ 0x4ea, 0xc330, 0x0000 }, { 0x4d2, 0x0002, 0x0002 },
++	{ 0x614, 0xffff, 0x8491 }, { 0x61a, 0x007f, 0x0028 }, { 0x624, 0x0103, 0x0103 },
++	{ 0x626, 0xc330, 0x0000 }, { 0x60e, 0x0002, 0x0002 },
++	{ 0xa00, 0x0008, 0x0008 }, { 0xa06, 0x0040, 0x0040 },
++};
++static u32 pmic_saved[ARRAY_SIZE(pmic_sleep)];
++static bool pmic_applied;
++
++/* INFRA_AO 0x338 bits 3:2 route the modem's 26 MHz request (vendor md_cd_power_off clears them) */
++#define INFRA_MD_SRCLKENA_PA	0x10000338
++static void __iomem *md_srclkena;
++static u32 md_srclkena_saved;
++
++static void sleep_settings_apply(void)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(pmic_sleep); i++)
++		if (regmap_read(pmic, pmic_sleep[i].reg, &pmic_saved[i]))
++			return;
++	for (i = 0; i < ARRAY_SIZE(pmic_sleep); i++)
++		regmap_update_bits(pmic, pmic_sleep[i].reg, pmic_sleep[i].mask, pmic_sleep[i].val);
++	pmic_applied = true;
++	if (md_srclkena) {
++		md_srclkena_saved = readl(md_srclkena + 0x338);
++		writel((md_srclkena_saved & ~0xc) | 0x10, md_srclkena + 0x338);
++	}
++}
++
++static void sleep_settings_restore(void)
++{
++	int i;
++
++	if (!pmic_applied)
++		return;
++	if (md_srclkena)
++		writel(md_srclkena_saved, md_srclkena + 0x338);
++	for (i = ARRAY_SIZE(pmic_sleep) - 1; i >= 0; i--)
++		regmap_write(pmic, pmic_sleep[i].reg, pmic_saved[i]);
++	pmic_applied = false;
++}
++
++/* PMIC values can't be read from the idle path: snapshot them before each suspend */
++static int spm_pm_notify(struct notifier_block *nb, unsigned long ev, void *unused)
++{
++	u32 vproc9, vcore, vrf18, vproc7, vsram7, buck24, vsram;
++
++	if (ev == PM_POST_SUSPEND) {
++		sleep_settings_restore();
++		return NOTIFY_OK;
++	}
++	if (ev != PM_SUSPEND_PREPARE)
++		return NOTIFY_DONE;
++	sleep_settings_apply();
++	sl.slots_ok = false;
++	if (pmic_rd(PMIC_VPROC_CON9, &vproc9) || pmic_rd(PMIC_VCORE1_CON12, &vcore) ||
++	    pmic_rd(PMIC_VRF18_0_CON0, &vrf18) || pmic_rd(0x482, &vproc7) ||
++	    pmic_rd(0x4aa, &vsram7) || pmic_rd(0x424, &buck24) ||
++	    pmic_rd(PMIC_LDO_VSRAM_CON0, &vsram))
++		return NOTIFY_DONE;
++	if (vcore != VCORE_1V15 || !(vproc9 & 1)) {
++		pr_warn("tb7304x-spm: unexpected PMIC state (VCORE %02x VPROC_CON9 %04x), SPM off for this suspend\n",
++			vcore, vproc9);
++		return NOTIFY_DONE;
++	}
++	/* vendor PMIC_WRAP_PHASE_DEEPIDLE order, every write the current value */
++	sl.sp[0] = (struct slot){ 0x482, vproc7 };
++	sl.sp[1] = (struct slot){ 0x482, vproc7 };
++	sl.sp[2] = (struct slot){ PMIC_VCORE1_CON12, VCORE_1V15 };
++	sl.sp[3] = (struct slot){ PMIC_VCORE1_CON12, VCORE_1V15 };
++	sl.sp[4] = (struct slot){ PMIC_VCORE1_CON12, VCORE_1V15 };
++	sl.sp[5] = (struct slot){ PMIC_VCORE1_CON12, VCORE_1V15 };
++	sl.sp[6] = (struct slot){ 0x424, buck24 };
++	sl.sp[7] = (struct slot){ PMIC_VRF18_0_CON0, vrf18 };
++	sl.sp[8] = (struct slot){ 0x4aa, vsram7 };
++	sl.sp[9] = (struct slot){ PMIC_VRF18_0_CON0, vrf18 };
++	sl.reserve3 = (((buck24 >> 8) & 0x7f) << 8) | (buck24 & 0x7f);
++	/* vendor PMIC_WRAP_PHASE_SUSPEND order, every write the current value */
++	sl.ss[0] = (struct slot){ PMIC_VPROC_CON9, vproc9 };
++	sl.ss[1] = (struct slot){ PMIC_VPROC_CON9, vproc9 };
++	sl.ss[2] = (struct slot){ PMIC_VCORE1_CON12, VCORE_1V15 };
++	sl.ss[3] = (struct slot){ PMIC_VCORE1_CON12, VCORE_1V15 };
++	sl.ss[4] = (struct slot){ PMIC_VCORE1_CON12, VCORE_1V15 };
++	sl.ss[5] = (struct slot){ PMIC_VCORE1_CON12, VCORE_1V15 };
++	sl.ss[6] = (struct slot){ PMIC_LDO_VSRAM_CON0, vsram };
++	sl.ss[7] = (struct slot){ PMIC_VRF18_0_CON0, vrf18 };
++	sl.ss[8] = (struct slot){ PMIC_LDO_VSRAM_CON0, vsram };
++	sl.ss[9] = (struct slot){ PMIC_VRF18_0_CON0, vrf18 };
++	sl.slots_ok = true;
++	return NOTIFY_OK;
++}
++
++static struct notifier_block spm_pm_nb = { .notifier_call = spm_pm_notify };
++
++
++static int __init tb_spm_init(void)
++{
++	struct cpuidle_driver *drv;
++	struct device_node *np;
++	struct platform_device *pw;
++	int i, ret;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6735m-pwrap");
++	pw = np ? of_find_device_by_node(np) : NULL;
++	of_node_put(np);
++	pmic = pw ? dev_get_regmap(&pw->dev, NULL) : NULL;
++	if (pw)
++		put_device(&pw->dev);
++	if (!pmic)
++		return -ENODEV;
++
++	spm = ioremap(SPM_PA, SZ_4K);
++	pwrap = ioremap(PWRAP_PA, SZ_4K);
++	rgu = ioremap(RGU_PA, SZ_4K);
++	gicd = ioremap(GICD_PA, SZ_4K);
++	if (!spm || !pwrap || !rgu || !gicd) {
++		ret = -ENOMEM;
++		goto err_map;
++	}
++	pdev = platform_device_register_simple("tb7304x-spm", -1, NULL, 0);
++	if (IS_ERR(pdev)) {
++		ret = PTR_ERR(pdev);
++		goto err_map;
++	}
++	dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
++	fw = dma_alloc_coherent(&pdev->dev, sizeof(spm_suspend_fw), &fw_pa, GFP_KERNEL);
++	if (!fw) {
++		ret = -ENOMEM;
++		goto err_pdev;
++	}
++	pr_info("tb7304x-spm: breadcrumb left by the last run: %08x\n", readl(rgu + RGU_NONRST2));
++	spm_one_time_init();
++	md_srclkena = ioremap(INFRA_MD_SRCLKENA_PA & ~0xfff, SZ_4K);
++	register_pm_notifier(&spm_pm_nb);
++
++	cpuidle_pause_and_lock();
++	drv = cpuidle_get_driver();
++	for (i = 0; drv && i < drv->state_count; i++)
++		if (drv->states[i].enter_s2idle) {
++			hooked = &drv->states[i];
++			orig_enter_s2idle = hooked->enter_s2idle;
++			hooked->enter_s2idle = spm_enter_s2idle;
++			break;
++		}
++	cpuidle_resume_and_unlock();
++	if (!hooked) {
++		ret = -ENODEV;
++		goto err_nb;
++	}
++	pr_info("tb7304x-spm: SPM PCM code in s2idle state \"%s\" of %s, wake_src %08x\n",
++		hooked->name, drv->name, wake_src);
++	return 0;
++
++err_nb:
++	unregister_pm_notifier(&spm_pm_nb);
++	if (md_srclkena)
++		iounmap(md_srclkena);
++	dma_free_coherent(&pdev->dev, sizeof(spm_suspend_fw), fw, fw_pa);
++err_pdev:
++	platform_device_unregister(pdev);
++err_map:
++	if (gicd) iounmap(gicd);
++	if (rgu) iounmap(rgu);
++	if (pwrap) iounmap(pwrap);
++	if (spm) iounmap(spm);
++	return ret;
++}
++
++static void __exit tb_spm_exit(void)
++{
++	cpuidle_pause_and_lock();
++	hooked->enter_s2idle = orig_enter_s2idle;
++	cpuidle_resume_and_unlock();
++	unregister_pm_notifier(&spm_pm_nb);
++	sleep_settings_restore();
++	if (md_srclkena)
++		iounmap(md_srclkena);
++	pcm_reset_idle();
++	dma_free_coherent(&pdev->dev, sizeof(spm_suspend_fw), fw, fw_pa);
++	platform_device_unregister(pdev);
++	writel(0, rgu + RGU_NONRST2);
++	iounmap(gicd);
++	iounmap(rgu);
++	iounmap(pwrap);
++	iounmap(spm);
++}
++
++module_init(tb_spm_init);
++module_exit(tb_spm_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MT6735M SPM deep idle in suspend-to-idle (TB-7304X)");

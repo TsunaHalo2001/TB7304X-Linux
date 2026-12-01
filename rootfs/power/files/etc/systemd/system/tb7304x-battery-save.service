@@ -1,0 +1,6 @@
+[Unit]
+Description=TB-7304X: save the counted battery charge
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/battery-charge save

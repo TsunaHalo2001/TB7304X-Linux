@@ -1,0 +1,3 @@
+url=https://gitlab.com/mt6735-mainline/linux.git
+branch=mt6735-stable-6.1.y
+commit=6cb4601ba6338679452925f294dfb7df92091e0a

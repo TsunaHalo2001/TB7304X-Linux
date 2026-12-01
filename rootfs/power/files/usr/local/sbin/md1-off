@@ -1,0 +1,17 @@
+#!/bin/sh
+# Power down the MT6735 MD1 (modem) domain using the mtk-scpsys power-off sequence:
+# bus protection, SRAM PDN, ISO, RST_B low, CLK_DIS, PWR_ON/PWR_ON_2ND low.
+rd() { busybox devmem "$1" 32; }
+wr() { busybox devmem "$1" 32 "$(printf 0x%x "$2")"; }
+[ $(( $(rd 0x1000660c) & 1 )) = 0 ] && { echo "md1 already off"; exit 0; }
+v=$(( $(rd 0x10000220) )); wr 0x10000220 $(( v | 0x1f000000 ))
+i=0; while [ $(( $(rd 0x10000228) & 0x1f000000 )) != $(( 0x1f000000 )) ]; do i=$((i+1)); [ $i -gt 200 ] && { echo "bus protect ack timeout"; exit 1; }; done
+c=0x10006284
+v=$(( $(rd $c) )); v=$(( v | 0x100 )); wr $c $v
+v=$(( v | 0x2 ));  wr $c $v
+v=$(( v & ~0x1 )); wr $c $v
+v=$(( v | 0x10 )); wr $c $v
+v=$(( v & ~0x4 )); wr $c $v
+v=$(( v & ~0x8 )); wr $c $v
+i=0; while [ $(( ($(rd 0x1000660c) | $(rd 0x10006610)) & 1 )) != 0 ]; do i=$((i+1)); [ $i -gt 200 ] && { echo "power-off ack timeout"; exit 1; }; done
+echo "md1 off"

@@ -1,0 +1,951 @@
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index b113cbb41..b059841de 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt2712-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6737t-samsung-grandpplte.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt8735-lenovo-tb7304x.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6755-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-evb.dtb
+diff --git a/arch/arm64/boot/dts/mediatek/mt6328.dtsi b/arch/arm64/boot/dts/mediatek/mt6328.dtsi
+index 3f0bc72ec..b73e94d4e 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6328.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6328.dtsi
+@@ -16,6 +16,14 @@ mt6328: pmic {
+ 		interrupt-controller;
+ 		#interrupt-cells = <2>;
+ 
++		mt6328_rtc: rtc {
++			compatible = "mediatek,mt6323-rtc";
++		};
++
++		mt6328_battery: battery-monitor {
++			compatible = "mediatek,mt6328-battery";
++		};
++
+ 		mt6328_keys: keys {
+ 			compatible = "mediatek,mt6328-keys";
+ 			mediatek,long-press-mode = <1>;
+diff --git a/arch/arm64/boot/dts/mediatek/mt6735.dtsi b/arch/arm64/boot/dts/mediatek/mt6735.dtsi
+index d56309089..705a7be7b 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6735.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6735.dtsi
+@@ -124,6 +124,8 @@ system_clk: sysclk {
+ 
+ 	timer {
+ 		compatible = "arm,armv8-timer";
++		/* not compensated for the sleep after an SPM cluster power-down: take sleep time from the RTC */
++		arm,no-tick-in-suspend;
+ 		interrupt-parent = <&gic>;
+ 		interrupts = <GIC_PPI 13
+ 			     (GIC_CPU_MASK_SIMPLE(8) | IRQ_TYPE_LEVEL_LOW)>,
+@@ -361,6 +363,58 @@ gic: interrupt-controller@10220000 {
+ 			interrupt-parent = <&gic>;
+ 		};
+ 
++		i2c0: i2c@11007000 {
++			compatible = "mediatek,mt6735-i2c", "mediatek,mt8173-i2c";
++			reg = <0 0x11007000 0 0x1000>,
++			      <0 0x11000180 0 0x80>;
++			interrupts = <GIC_SPI 84 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&pericfg CLK_I2C0>, <&pericfg CLK_APDMA>;
++			clock-names = "main", "dma";
++			clock-div = <16>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c1: i2c@11008000 {
++			compatible = "mediatek,mt6735-i2c", "mediatek,mt8173-i2c";
++			reg = <0 0x11008000 0 0x1000>,
++			      <0 0x11000200 0 0x80>;
++			interrupts = <GIC_SPI 85 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&pericfg CLK_I2C1>, <&pericfg CLK_APDMA>;
++			clock-names = "main", "dma";
++			clock-div = <16>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c2: i2c@11009000 {
++			compatible = "mediatek,mt6735-i2c", "mediatek,mt8173-i2c";
++			reg = <0 0x11009000 0 0x1000>,
++			      <0 0x11000280 0 0x80>;
++			interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&pericfg CLK_I2C2>, <&pericfg CLK_APDMA>;
++			clock-names = "main", "dma";
++			clock-div = <16>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c3: i2c@1100f000 {
++			compatible = "mediatek,mt6735-i2c", "mediatek,mt8173-i2c";
++			reg = <0 0x1100f000 0 0x1000>,
++			      <0 0x11000300 0 0x80>;
++			interrupts = <GIC_SPI 87 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&pericfg CLK_I2C3>, <&pericfg CLK_APDMA>;
++			clock-names = "main", "dma";
++			clock-div = <16>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		uart0: serial@11002000 {
+ 			compatible = "mediatek,mt6735-uart", "mediatek,mt6577-uart";
+ 			reg = <0 0x11002000 0 0x1000>;
+@@ -519,6 +573,27 @@ mmc2: mmc@11250000 {
+ 			status = "disabled";
+ 		};
+ 
++		auxadc: adc@11001000 {
++			compatible = "mediatek,mt6735-auxadc";
++			reg = <0 0x11001000 0 0x1000>;
++			clocks = <&pericfg CLK_AUXADC>;
++			clock-names = "main";
++			#io-channel-cells = <1>;
++			status = "disabled";
++		};
++
++		thermal: thermal-sensor@1100b000 {
++			compatible = "mediatek,mt6735-thermal";
++			reg = <0 0x1100b000 0 0x1000>;
++			interrupts = <GIC_SPI 78 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&pericfg CLK_THERM>, <&pericfg CLK_AUXADC>;
++			clock-names = "therm", "auxadc";
++			resets = <&pericfg RST_THERM>;
++			mediatek,auxadc = <&auxadc>;
++			mediatek,apmixedsys = <&apmixedsys>;
++			#thermal-sensor-cells = <0>;
++		};
++
+ 		mfgsys: syscon@13000000 {
+ 			compatible = "mediatek,mt6735-mfgsys", "syscon";
+ 			reg = <0 0x13000000 0 0x1000>;
+@@ -692,6 +767,7 @@ mipi_tx: dsi-phy@14017000 {
+ 		imgsys: syscon@15000000 {
+ 			compatible = "mediatek,mt6735-imgsys", "syscon";
+ 			reg = <0 0x15000000 0 0x1000>;
++			power-domains = <&scpsys MT6735_POWER_DOMAIN_ISP>;
+ 			#clock-cells = <1>;
+ 		};
+ 
+@@ -708,6 +784,43 @@ smi_larb2: memory-controller@15001000 {
+ 			mediatek,smi = <&smi_common>;
+ 		};
+ 
++		/*
++		 * Camera capture: CAM pass 1 (0x15004000), sensor interface
++		 * (SENINF, 0x15008000) and the MIPI CSI-2 rx analog blocks of
++		 * both ports (0x10215800). Also the sensor master clock.
++		 */
++		cam: camera@15004000 {
++			compatible = "mediatek,mt6735-cam";
++			reg = <0 0x15004000 0 0x1000>,
++			      <0 0x15008000 0 0x1000>,
++			      <0 0x10215800 0 0x800>;
++			reg-names = "cam", "seninf", "mipirx";
++			interrupts = <GIC_SPI 183 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&topckgen CAMTG_SEL>,
++				 <&imgsys CLK_CAM_SMI>,
++				 <&imgsys CLK_CAM_CAM>,
++				 <&imgsys CLK_SEN_TG>,
++				 <&imgsys CLK_SEN_CAM>;
++			clock-names = "camtg", "smi", "cam", "tg", "sen";
++			power-domains = <&scpsys MT6735_POWER_DOMAIN_ISP>;
++			iommus = <&m4u M4U_PORT_IMGO>;
++			#clock-cells = <0>;
++			status = "disabled";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++				};
++
++				port@1 {
++					reg = <1>;
++				};
++			};
++		};
++
+ 		vdecsys: syscon@16000000 {
+ 			compatible = "mediatek,mt6735-vdecsys", "syscon";
+ 			reg = <0 0x16000000 0 0x1000>;
+@@ -728,6 +841,23 @@ smi_larb1: memory-controller@16010000 {
+ 			mediatek,smi = <&smi_common>;
+ 		};
+ 
++		vdec: video-codec@16020000 {
++			compatible = "mediatek,mt6735-vdec";
++			reg = <0 0x16020000 0 0x6000>;
++			interrupts = <GIC_SPI 179 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&vdecsys CLK_VDEC>;
++			clock-names = "vdec";
++			power-domains = <&scpsys MT6735_POWER_DOMAIN_VDE>;
++			iommus = <&m4u M4U_PORT_HW_VDEC_MC_EXT>,
++				 <&m4u M4U_PORT_HW_VDEC_PP_EXT>,
++				 <&m4u M4U_PORT_HW_VDEC_AVC_MV_EXT>,
++				 <&m4u M4U_PORT_HW_VDEC_PRED_RD_EXT>,
++				 <&m4u M4U_PORT_HW_VDEC_PRED_WR_EXT>,
++				 <&m4u M4U_PORT_HW_VDEC_VLD_EXT>,
++				 <&m4u M4U_PORT_HW_VDEC_PPWRAP_EXT>;
++			mediatek,vdecsys = <&vdecsys>;
++		};
++
+ 		vencsys: syscon@17000000 {
+ 			compatible = "mediatek,mt6735-vencsys", "syscon";
+ 			reg = <0 0x17000000 0 0x1000>;
+diff --git a/arch/arm64/boot/dts/mediatek/mt6735m.dtsi b/arch/arm64/boot/dts/mediatek/mt6735m.dtsi
+new file mode 100644
+index 000000000..2f535d90d
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6735m.dtsi
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/dts-v1/;
++
++#include "mt6735.dtsi"
++
++&pio {
++	compatible = "mediatek,mt6735m-pinctrl";
++	gpio-ranges = <&pio 0 0 198>;
++
++	/delete-node/ mmc2_pins_default;
++	/delete-node/ mmc2_pins_uhs;
++};
++
++&pwrap {
++	/* No WACS3 channel, so the register map differs from MT6735 */
++	compatible = "mediatek,mt6735m-pwrap";
++};
++
++/* MT6735M has OVL1, which moves every display block after OVL0 up by one slot */
++&disp_rdma0 {
++	reg = <0 0x14009000 0 0x1000>;
++	interrupts = <GIC_SPI 195 IRQ_TYPE_LEVEL_LOW>;
++};
++
++&color {
++	reg = <0 0x1400c000 0 0x1000>;
++	interrupts = <GIC_SPI 198 IRQ_TYPE_LEVEL_LOW>;
++};
++
++&dither {
++	reg = <0 0x14010000 0 0x1000>;
++	interrupts = <GIC_SPI 202 IRQ_TYPE_LEVEL_LOW>;
++};
++
++&dsi {
++	reg = <0 0x14012000 0 0x1000>;
++	interrupts = <GIC_SPI 204 IRQ_TYPE_LEVEL_LOW>;
++};
++
++&disp_mutex {
++	compatible = "mediatek,mt6735m-disp-mutex", "mediatek,mt6735-disp-mutex";
++	reg = <0 0x14015000 0 0x1000>;
++};
++
++&smi_larb0 {
++	reg = <0 0x14016000 0 0x1000>;
++};
++
++&smi_common {
++	reg = <0 0x14017000 0 0x1000>;
++};
++
++&mipi_tx {
++	reg = <0 0x14018000 0 0x1000>;
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mt8735-lenovo-tb7304x.dts b/arch/arm64/boot/dts/mediatek/mt8735-lenovo-tb7304x.dts
+new file mode 100644
+index 000000000..ce1e50d02
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt8735-lenovo-tb7304x.dts
+@@ -0,0 +1,676 @@
++// SPDX-License-Identifier: BSD-3-Clause
++/*
++ * Device Tree Source for Lenovo Tab 7 Essential (TB-7304X)
++ * MediaTek MT8735D / MT6735M Quad-core Cortex-A53
++ */
++
++/dts-v1/;
++
++#include "mt6735m.dtsi"
++#include "mt6328.dtsi"
++#include <dt-bindings/thermal/thermal.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/pinctrl/mediatek,mt6735-pinctrl.h>
++
++/ {
++	model = "Lenovo Tab 7 Essential (TB-7304X)";
++	compatible = "lenovo,tb7304x", "mediatek,mt8735d", "mediatek,mt6735m", "mediatek,mt6735";
++
++	aliases {
++		serial0 = &uart0;
++		mmc0 = &mmc0;
++		mmc1 = &mmc1;
++	};
++
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		stdout-path = "framebuffer";
++
++		/* Fallback kernel command line used if bootloader doesn't provide one */
++		zimage64,cmdline-override = "console=tty0 console=ttyMT0,921600n1 ignore_loglevel clk_ignore_unused pd_ignore_unused regulator_ignore_unused net.ifnames=0 biosdevname=0 ip=192.168.42.2:192.168.42.1:192.168.42.1:255.255.255.0:lenovo-tab7:usb0:off root=/dev/mmcblk0p22 rootfstype=ext4 rootwait rw panic=0";
++
++		framebuffer: framebuffer@7f7b0000 {
++			compatible = "simple-framebuffer";
++			reg = <0 0x7f7b0000 0 0x260000>;
++			width = <600>;
++			height = <1024>;
++			stride = <2432>;
++			format = "a8r8g8b8";
++		};
++	};
++
++	/* 1 GB RAM total: 0x40000000 to 0x80000000 */
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0 0x40000000 0 0x40000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		ramoops@43f10000 {
++			compatible = "ramoops";
++			reg = <0x0 0x43f10000 0x0 0x000e0000>;
++			no-map;
++
++			record-size = <0x00080000>;
++			console-size = <0x00010000>;
++			ftrace-size  = <0x00020000>;
++			pmsg-size    = <0x00010000>;
++		};
++
++		/* Must not overlap fb_mem: fbcon would paint over the Wi-Fi firmware */
++		/delete-node/ memory@7f800000;
++
++		wifi_emi_mem: memory@7f000000 {
++			compatible = "mediatek,consys-reserve-memory";
++			reg = <0 0x7f000000 0 0x100000>;
++			no-map;
++		};
++
++		/* Bootloader framebuffer ends at 0x7fa10000 */
++		fb_mem: memory@7f100000 {
++			reg = <0 0x7f100000 0 0x910000>;
++			no-map;
++		};
++	};
++
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		/* 25.4 kHz: 26 MHz / 1024. Levels follow perceived brightness, 11 x 93 steps gives 0-1023 */
++		pwms = <&disp_pwm 0 39385>;
++		brightness-levels = <16 18 24 32 64 110 170 260 400 600 800 1023>;
++		num-interpolated-steps = <93>;
++		default-brightness-level = <1023>;
++		status = "okay";
++	};
++
++	/*
++	 * Panel power (stock "gpio_lcd_pwr"). The bootloader turns it on; the panel driver turns it
++	 * off when the display is off and in suspend (about 8 mA).
++	 */
++	lcd_vdd: regulator-lcd-vdd {
++		compatible = "regulator-fixed";
++		regulator-name = "lcd-vdd";
++		gpio = <&pio 83 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-boot-on;
++		startup-delay-us = <20000>;
++		off-on-delay-us = <100000>;
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&gpio_keys_default>;
++
++		key-volume-up {
++			label = "Volume Up";
++			linux,code = <KEY_VOLUMEUP>;
++			gpios = <&pio 84 GPIO_ACTIVE_LOW>;
++		};
++
++		key-volume-down {
++			label = "Volume Down";
++			linux,code = <KEY_VOLUMEDOWN>;
++			gpios = <&pio 85 GPIO_ACTIVE_LOW>;
++		};
++	};
++
++	/* Vibration motor on the PMIC VIBR LDO (3.3 V, confirmed by test M133). */
++	vibrator {
++		compatible = "regulator-haptic";
++		haptic-supply = <&mt6328_vibr_reg>;
++		min-microvolt = <3300000>;
++		max-microvolt = <3300000>;
++	};
++};
++
++/* Stock bat_meter values. Profiles are depth of discharge in stock, inverted here. */
++/ {
++	battery: battery {
++		compatible = "simple-battery";
++		charge-full-design-microamp-hours = <3515000>;
++		voltage-max-design-microvolt = <4350000>;
++		ocv-capacity-celsius = <(-10) 0 25 50>;
++		ocv-capacity-table-0 = <4335000 100>, <4300000 97>, <4277000 96>, <4256000 94>, <4238000 93>,
++				       <4221000 91>, <4203000 90>, <4187000 88>, <4170000 87>, <4154000 85>,
++				       <4138000 84>, <4121000 82>, <4108000 81>, <4094000 79>, <4080000 78>,
++				       <4062000 76>, <4038000 75>, <4010000 73>, <3988000 72>, <3969000 71>,
++				       <3955000 69>, <3942000 68>, <3932000 66>, <3923000 65>, <3915000 63>,
++				       <3907000 62>, <3898000 60>, <3889000 59>, <3880000 57>, <3871000 56>,
++				       <3863000 54>, <3855000 53>, <3848000 51>, <3840000 50>, <3833000 48>,
++				       <3827000 47>, <3821000 45>, <3814000 44>, <3809000 43>, <3804000 41>,
++				       <3800000 40>, <3796000 38>, <3793000 37>, <3789000 35>, <3786000 34>,
++				       <3783000 32>, <3780000 31>, <3777000 29>, <3774000 28>, <3770000 26>,
++				       <3766000 25>, <3762000 23>, <3758000 22>, <3753000 20>, <3749000 19>,
++				       <3738000 17>, <3731000 16>, <3726000 15>, <3720000 13>, <3715000 12>,
++				       <3709000 10>, <3702000 9>, <3695000 7>, <3685000 6>, <3669000 4>,
++				       <3645000 3>, <3611000 1>, <3564000 0>;
++		ocv-capacity-table-1 = <4340000 100>, <4319000 99>, <4300000 97>, <4282000 96>, <4265000 94>,
++				       <4250000 93>, <4235000 91>, <4219000 90>, <4204000 89>, <4190000 87>,
++				       <4174000 86>, <4160000 84>, <4144000 83>, <4129000 82>, <4114000 80>,
++				       <4101000 79>, <4090000 77>, <4082000 76>, <4069000 74>, <4046000 73>,
++				       <4015000 72>, <3989000 70>, <3972000 69>, <3956000 67>, <3944000 66>,
++				       <3934000 65>, <3925000 63>, <3917000 62>, <3909000 60>, <3899000 59>,
++				       <3889000 57>, <3880000 56>, <3871000 55>, <3863000 53>, <3854000 52>,
++				       <3847000 50>, <3840000 49>, <3834000 47>, <3828000 46>, <3821000 45>,
++				       <3816000 43>, <3811000 42>, <3806000 40>, <3801000 39>, <3797000 38>,
++				       <3793000 36>, <3789000 35>, <3785000 33>, <3782000 32>, <3780000 30>,
++				       <3777000 29>, <3774000 28>, <3771000 26>, <3768000 25>, <3764000 23>,
++				       <3760000 22>, <3755000 21>, <3749000 19>, <3742000 18>, <3737000 16>,
++				       <3730000 15>, <3722000 13>, <3713000 12>, <3706000 11>, <3703000 9>,
++				       <3700000 8>, <3695000 6>, <3681000 5>, <3641000 3>, <3578000 2>,
++				       <3482000 1>, <3400000 0>;
++		ocv-capacity-table-2 = <4333000 100>, <4314000 99>, <4295000 97>, <4279000 96>, <4263000 94>,
++				       <4247000 93>, <4231000 91>, <4215000 90>, <4200000 89>, <4184000 87>,
++				       <4169000 86>, <4154000 84>, <4138000 83>, <4123000 82>, <4108000 80>,
++				       <4094000 79>, <4080000 77>, <4072000 76>, <4063000 74>, <4043000 73>,
++				       <4018000 72>, <3998000 70>, <3984000 69>, <3974000 67>, <3969000 66>,
++				       <3961000 64>, <3947000 63>, <3931000 62>, <3916000 60>, <3901000 59>,
++				       <3891000 57>, <3880000 56>, <3872000 54>, <3863000 53>, <3854000 52>,
++				       <3847000 50>, <3841000 49>, <3834000 47>, <3828000 46>, <3823000 45>,
++				       <3816000 43>, <3811000 42>, <3806000 40>, <3802000 39>, <3798000 37>,
++				       <3794000 36>, <3790000 35>, <3785000 33>, <3781000 32>, <3776000 30>,
++				       <3770000 29>, <3765000 27>, <3759000 26>, <3754000 25>, <3749000 23>,
++				       <3745000 22>, <3741000 20>, <3736000 19>, <3730000 17>, <3723000 16>,
++				       <3716000 15>, <3708000 13>, <3697000 12>, <3692000 10>, <3690000 9>,
++				       <3688000 8>, <3683000 6>, <3668000 5>, <3622000 3>, <3554000 2>,
++				       <3400000 0>;
++		ocv-capacity-table-3 = <4338000 100>, <4307000 99>, <4291000 97>, <4275000 96>, <4259000 94>,
++				       <4242000 93>, <4227000 91>, <4211000 90>, <4195000 89>, <4180000 87>,
++				       <4164000 86>, <4149000 84>, <4134000 83>, <4119000 81>, <4105000 80>,
++				       <4090000 79>, <4075000 77>, <4061000 76>, <4049000 74>, <4038000 73>,
++				       <4018000 71>, <4004000 70>, <3996000 69>, <3984000 67>, <3972000 66>,
++				       <3960000 64>, <3945000 63>, <3928000 61>, <3911000 60>, <3898000 59>,
++				       <3888000 57>, <3878000 56>, <3869000 54>, <3860000 53>, <3852000 51>,
++				       <3845000 50>, <3838000 48>, <3832000 47>, <3826000 46>, <3819000 44>,
++				       <3813000 43>, <3808000 41>, <3803000 40>, <3798000 38>, <3793000 37>,
++				       <3789000 36>, <3785000 34>, <3780000 33>, <3774000 31>, <3764000 30>,
++				       <3754000 28>, <3748000 27>, <3741000 26>, <3734000 24>, <3730000 23>,
++				       <3725000 21>, <3721000 20>, <3716000 18>, <3709000 17>, <3702000 16>,
++				       <3696000 14>, <3688000 13>, <3679000 11>, <3676000 10>, <3675000 8>,
++				       <3672000 7>, <3666000 6>, <3636000 4>, <3581000 3>, <3506000 1>,
++				       <3400000 0>;
++	};
++};
++
++&mt6328_battery {
++	monitored-battery = <&battery>;
++};
++
++/* Secondary CPU boot: arch/arm64/kernel/smp_mt6735.c */
++&cpu0 {
++	enable-method = "mediatek,mt6735-smp";
++	#cooling-cells = <2>;
++};
++
++&cpu1 {
++	enable-method = "mediatek,mt6735-smp";
++};
++
++&cpu2 {
++	enable-method = "mediatek,mt6735-smp";
++};
++
++&cpu3 {
++	enable-method = "mediatek,mt6735-smp";
++};
++
++&toprgu {
++	timeout-sec = <31>;
++	/*
++	 * No pretimeout: with the bark interrupt the driver runs the watchdog in dual mode with the
++	 * bark at timeout/2, exactly systemd's ping interval. The bark hangs the SoC and the reset
++	 * follows (the random "freeze" of M73-M78).
++	 */
++	/delete-property/ interrupts;
++};
++
++/* Internal eMMC storage */
++&mmc0 {
++	status = "okay";
++
++	bus-width = <8>;
++	max-frequency = <200000000>;
++	cap-mmc-highspeed;
++	mmc-ddr-1_8v;
++	mmc-hs200-1_8v;
++	non-removable;
++
++	mediatek,hs200-cmd-int-delay = <11>;
++	mediatek,hs400-cmd-int-delay = <6>;
++	mediatek,hs400-cmd-resp-sel-rising;
++	mediatek,hs400-ds-dly3 = <10>;
++	mediatek,latch-ck = <1>;
++};
++
++/* MicroSD card slot */
++&mmc1 {
++	status = "okay";
++
++	bus-width = <4>;
++	max-frequency = <200000000>;
++	cap-sd-highspeed;
++	sd-uhs-sdr12;
++	sd-uhs-sdr25;
++	sd-uhs-sdr50;
++	sd-uhs-sdr104;
++	sd-uhs-ddr50;
++
++	/* card detect as in the stock DT: GPIO11, pulled up, low with a card in (GPIO5 floats) */
++	cd-gpios = <&pio 11 GPIO_ACTIVE_LOW>;
++};
++
++&mt6328_keys {
++	status = "okay";
++};
++
++/*
++ * Rails the bootloader leaves on that have no consumer in this DT yet. Without these the
++ * regulator core turns them off 30 s after boot (LK drops regulator_ignore_unused from the
++ * cmdline): vemc_3v3 powers the eMMC and vusb33 the USB PHY.
++ */
++&mt6328_vaux18_reg {
++	regulator-always-on;
++};
++
++&mt6328_vaud28_reg {
++	regulator-always-on;
++};
++
++&mt6328_vusb33_reg {
++	regulator-always-on;
++};
++
++&mt6328_vemc33_reg {
++	regulator-always-on;
++};
++
++&mt6328_vtref_reg {
++	regulator-always-on;
++};
++
++&mt6328_vio28_reg {
++	regulator-always-on;
++};
++
++&pio {
++	cam_default: cam-default-pins {
++		pins-mclk {
++			pinmux = <PINMUX_GPIO45__FUNC_CMMCLK0>;
++		};
++	};
++
++	i2c0_default: i2c0-default-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO47__FUNC_SDA0>,
++				 <PINMUX_GPIO48__FUNC_SCL0>;
++		};
++	};
++
++	gpio_keys_default: gpio-keys-default-pins {
++		pins-vol-up {
++			pinmux = <PINMUX_GPIO84__FUNC_GPIO84>;
++		};
++
++		pins-vol-down {
++			pinmux = <PINMUX_GPIO85__FUNC_GPIO85>;
++		};
++	};
++
++	touchscreen_default: touchscreen-default-pins {
++		pins-reset {
++			pinmux = <PINMUX_GPIO62__FUNC_GPIO62>;
++		};
++
++		pins-eint {
++			pinmux = <PINMUX_GPIO10__FUNC_GPIO10>;
++		};
++	};
++
++	disp_pwm_pins: disp-pwm-pins {
++		pins-pwm {
++			pinmux = <PINMUX_GPIO69__FUNC_DISP_PWM>;
++		};
++	};
++
++};
++
++&disp_pwm {
++	pinctrl-names = "default";
++	pinctrl-0 = <&disp_pwm_pins>;
++	/delete-property/ power-domains;
++	status = "okay";
++};
++
++&pwrap {
++	status = "okay";
++};
++
++/* USB OTG controller */
++&usb2 {
++	status = "okay";
++
++	usb_con: connector {
++		compatible = "usb-b-connector";
++		type = "micro";
++	};
++};
++
++&usb2phy {
++	status = "okay";
++};
++
++/* MediaTek CONSYS (Connectivity Subsystem) for MT6625L */
++&{/soc} {
++	consys: consys@18070000 {
++		compatible = "mediatek,mt6735m-consys", "mediatek,mt6735-consys";
++		reg = <0 0x18070000 0 0x200>,
++		      <0 0x10212000 0 0x100>,
++		      <0 0x10000000 0 0x2000>,
++		      <0 0x10006000 0 0x1000>;
++		interrupts = <GIC_SPI 227 IRQ_TYPE_LEVEL_LOW>,
++		             <GIC_SPI 225 IRQ_TYPE_LEVEL_LOW>;
++		memory-region = <&wifi_emi_mem>;
++		status = "okay";
++	};
++
++	wifi: wifi@180f0000 {
++		compatible = "mediatek,wifi";
++		reg = <0 0x180f0000 0 0x1000>;
++		interrupts = <GIC_SPI 226 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&pericfg CLK_APDMA>;
++		clock-names = "wifi-dma";
++		status = "okay";
++	};
++
++	btif_tx: btif_tx@11000780 {
++		compatible = "mediatek,btif_tx";
++		reg = <0 0x11000780 0 0x80>;
++		interrupts = <GIC_SPI 111 IRQ_TYPE_LEVEL_LOW>;
++		status = "okay";
++	};
++
++	btif_rx: btif_rx@11000800 {
++		compatible = "mediatek,btif_rx";
++		reg = <0 0x11000800 0 0x80>;
++		interrupts = <GIC_SPI 112 IRQ_TYPE_LEVEL_LOW>;
++		status = "okay";
++	};
++
++	btif: btif@1100c000 {
++		compatible = "mediatek,btif";
++		reg = <0 0x1100c000 0 0x1000>;
++		interrupts = <GIC_SPI 90 IRQ_TYPE_LEVEL_LOW>;
++		/* BTIF moves data through AP_DMA; I2C uses that clock too and gates it when idle */
++		clocks = <&pericfg CLK_APDMA>;
++		clock-names = "apdmac";
++		status = "okay";
++	};
++};
++
++
++
++&{/soc} {
++	audio@11220000 {
++		compatible = "mediatek,mt6735-audio";
++		/*
++		 * Audio front end, the SPM registers switching its clock buffer,
++		 * and the IOCFG block holding the jack pin's pull setting
++		 */
++		reg = <0 0x11220000 0 0x1000>, <0 0x10006000 0 0x1000>,
++		      <0 0x10211a00 0 0x100>;
++		interrupts = <GIC_SPI 144 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&infracfg CLK_AUDIO>;
++		amp-gpios = <&pio 61 GPIO_ACTIVE_HIGH>;
++		jack-gpios = <&pio 12 GPIO_ACTIVE_LOW>;
++		mediatek,pmic = <&mt6328>;
++	};
++};
++
++/* Native display path. Panel chosen from the bootloader's /chosen atag,videolfb: nt51021b_dsi_vdo_gx */
++&ovl {
++	status = "okay";
++};
++
++&color {
++	status = "okay";
++};
++
++&dither {
++	status = "okay";
++};
++
++&disp_rdma0 {
++	status = "okay";
++};
++
++&disp_mutex {
++	status = "okay";
++};
++
++&mipi_tx {
++	status = "okay";
++};
++
++&dsi {
++	status = "okay";
++
++	panel: panel@0 {
++		compatible = "novatek,nt51021";
++		reg = <0>;
++		reset-gpios = <&pio 146 GPIO_ACTIVE_LOW>;
++		power-supply = <&lcd_vdd>;
++		backlight = <&backlight>;
++
++		port {
++			panel_in: endpoint {
++				remote-endpoint = <&dsi0_out>;
++			};
++		};
++	};
++};
++
++&dsi0_out {
++	remote-endpoint = <&panel_in>;
++};
++
++/ {
++	gpu_opp_table: opp-table-gpu {
++		compatible = "operating-points-v2";
++
++		opp-200000000 {
++			opp-hz = /bits/ 64 <200000000>;
++		};
++
++		opp-300000000 {
++			opp-hz = /bits/ 64 <300000000>;
++		};
++
++		opp-450000000 {
++			opp-hz = /bits/ 64 <450000000>;
++		};
++	};
++
++	thermal-zones {
++		soc_thermal: soc-thermal {
++			polling-delay = <1000>;
++			polling-delay-passive = <250>;
++			thermal-sensors = <&thermal>;
++
++			trips {
++				soc_alert: soc-alert {
++					temperature = <85000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				soc_crit: soc-crit {
++					temperature = <105000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&soc_alert>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++	};
++};
++
++/* Mali-T720 r1, 1 shader core; Vcore is shared, so no regulator of its own */
++&gpu {
++	operating-points-v2 = <&gpu_opp_table>;
++	#cooling-cells = <2>;
++	status = "okay";
++};
++
++/* larb0: display, larb1: video decoder, larb2: camera; larb3 (encoder) unused */
++
++&smi_larb2 {
++	status = "okay";
++};
++
++&smi_larb3 {
++	status = "disabled";
++};
++
++/* Touch rail: stock vtouch-supply; 2.8 V as the bootloader leaves it set */
++&mt6328_vgp1_reg {
++	regulator-min-microvolt = <2800000>;
++	regulator-max-microvolt = <2800000>;
++	regulator-always-on;
++};
++
++/*
++ * Cameras: both 2 MP raw sensors on I2C0, one MIPI lane each, sharing the
++ * MCLK0 pad. Rear: GC2375 on CSI port 0; front: SP2509 on CSI port 1.
++ */
++&i2c0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c0_default>;
++	clock-frequency = <100000>;
++	status = "okay";
++
++	camera@37 {
++		compatible = "galaxycore,gc2375";
++		reg = <0x37>;
++		clocks = <&cam>;
++		avdd-supply = <&mt6328_vcama_reg>;
++		dovdd-supply = <&mt6328_vcam_io_reg>;
++		reset-gpios = <&pio 44 GPIO_ACTIVE_LOW>;
++		powerdown-gpios = <&pio 82 GPIO_ACTIVE_HIGH>;
++		orientation = <1>;	/* back */
++		rotation = <270>;	/* scene up = image left, measured M150 */
++
++		port {
++			gc2375_out: endpoint {
++				remote-endpoint = <&cam_in0>;
++				data-lanes = <1>;
++			};
++		};
++	};
++
++	camera@3d {
++		compatible = "superpix,sp2509";
++		reg = <0x3d>;
++		clocks = <&cam>;
++		avdd-supply = <&mt6328_vcama_reg>;
++		dovdd-supply = <&mt6328_vcam_io_reg>;
++		reset-gpios = <&pio 76 GPIO_ACTIVE_LOW>;
++		powerdown-gpios = <&pio 86 GPIO_ACTIVE_HIGH>;
++		orientation = <0>;	/* front */
++		rotation = <90>;	/* scene up = image right, measured M150 */
++
++		port {
++			sp2509_out: endpoint {
++				remote-endpoint = <&cam_in1>;
++				data-lanes = <1>;
++			};
++		};
++	};
++};
++
++&cam {
++	pinctrl-names = "default";
++	pinctrl-0 = <&cam_default>;
++	status = "okay";
++
++	ports {
++		port@0 {
++			cam_in0: endpoint {
++				remote-endpoint = <&gc2375_out>;
++				data-lanes = <1>;
++			};
++		};
++
++		port@1 {
++			cam_in1: endpoint {
++				remote-endpoint = <&sp2509_out>;
++				data-lanes = <1>;
++			};
++		};
++	};
++};
++
++/* Touchscreen: stock DT lists 0x5d (Goodix) and 0x38 as alternatives */
++&i2c1 {
++	clock-frequency = <100000>;
++	status = "okay";
++
++	touchscreen@5d {
++		compatible = "goodix,gt911";
++		reg = <0x5d>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&touchscreen_default>;
++		interrupt-parent = <&pio>;
++		interrupts = <10 IRQ_TYPE_EDGE_FALLING>;
++		irq-gpios = <&pio 10 GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&pio 62 GPIO_ACTIVE_HIGH>;
++		AVDD28-supply = <&mt6328_vgp1_reg>;
++		VDDIO-supply = <&mt6328_vgp1_reg>;
++	};
++};
++
++/* Only 0x18 answers of the stock list (0x18, 0x20, 0x28, 0x4c); chip ID 0xfa. No IRQ line in the stock DT */
++&i2c2 {
++	clock-frequency = <100000>;
++	status = "okay";
++
++	accelerometer@18 {
++		compatible = "bosch,bma255";
++		reg = <0x18>;
++		/* Normal position is USB on top. Measured: screen up z=-g, USB down x=+g, buttons up y=-g */
++		mount-matrix = "0", "1", "0",
++			       "1", "0", "0",
++			       "0", "0", "1";
++	};
++};
++
++/* SM5414 charger at 0x49 (stock DT: EINT 68, CHGEN GPIO 124, SHDN GPIO 63) */
++&i2c3 {
++	clock-frequency = <100000>;
++	status = "okay";
++
++	charger@49 {
++		compatible = "siliconmitus,sm5414";
++		reg = <0x49>;
++		interrupt-parent = <&pio>;
++		interrupts = <68 IRQ_TYPE_LEVEL_LOW>;
++		/* Plugging or unplugging the charger wakes the tablet from suspend */
++		wakeup-source;
++	};
++};

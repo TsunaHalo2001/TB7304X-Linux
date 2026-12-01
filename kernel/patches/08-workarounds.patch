@@ -1,0 +1,92 @@
+diff --git a/drivers/base/power/domain.c b/drivers/base/power/domain.c
+index 6471b5592..6fdb1285b 100644
+--- a/drivers/base/power/domain.c
++++ b/drivers/base/power/domain.c
+@@ -1026,7 +1026,7 @@ static int genpd_runtime_resume(struct device *dev)
+ 	return ret;
+ }
+ 
+-static bool pd_ignore_unused;
++static bool pd_ignore_unused = true;
+ static int __init pd_ignore_unused_setup(char *__unused)
+ {
+ 	pd_ignore_unused = true;
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index 57b83665e..755a6ef97 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -1368,7 +1368,7 @@ static void __init clk_disable_unused_subtree(struct clk_core *core)
+ 		clk_core_disable_unprepare(core->parent);
+ }
+ 
+-static bool clk_ignore_unused __initdata;
++static bool clk_ignore_unused __initdata = true;
+ static int __init clk_ignore_unused_setup(char *__unused)
+ {
+ 	clk_ignore_unused = true;
+diff --git a/drivers/mmc/host/mtk-sd.c b/drivers/mmc/host/mtk-sd.c
+index fdd4db4cb..24ed0d63e 100644
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -2658,6 +2658,11 @@ static int msdc_drv_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto host_free;
+ 
++	if (!mmc->ocr_avail)
++		mmc->ocr_avail = MMC_VDD_28_29 | MMC_VDD_29_30 | MMC_VDD_30_31 |
++				 MMC_VDD_31_32 | MMC_VDD_32_33 | MMC_VDD_33_34 |
++				 MMC_VDD_165_195;
++
+ 	ret = msdc_of_clock_parse(pdev, host);
+ 	if (ret)
+ 		goto host_free;
+diff --git a/drivers/usb/gadget/function/u_ether.c b/drivers/usb/gadget/function/u_ether.c
+index e06022873..cd3ad826a 100644
+--- a/drivers/usb/gadget/function/u_ether.c
++++ b/drivers/usb/gadget/function/u_ether.c
+@@ -1122,18 +1122,12 @@ struct net_device *gether_connect(struct gether *link)
+ 
+ 		spin_lock(&dev->lock);
+ 		dev->port_usb = link;
+-		if (netif_running(dev->net)) {
+-			if (link->open)
+-				link->open(link);
+-		} else {
+-			if (link->close)
+-				link->close(link);
+-		}
++		if (link->open)
++			link->open(link);
+ 		spin_unlock(&dev->lock);
+ 
+ 		netif_carrier_on(dev->net);
+-		if (netif_running(dev->net))
+-			eth_start(dev, GFP_ATOMIC);
++		eth_start(dev, GFP_ATOMIC);
+ 
+ 	/* on error, disable any endpoints  */
+ 	} else {
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+index 666db8f17..27b1b990c 100644
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -239,13 +239,15 @@ static void mtk_wdt_init(struct watchdog_device *wdt_dev)
+ {
+ 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
+ 	void __iomem *wdt_base;
++	u32 reg;
+ 
+ 	wdt_base = mtk_wdt->wdt_base;
+ 
+-	if (readl(wdt_base + WDT_MODE) & WDT_MODE_EN) {
+-		set_bit(WDOG_HW_RUNNING, &wdt_dev->status);
+-		mtk_wdt_set_timeout(wdt_dev, wdt_dev->timeout);
+-	}
++	/* Explicitly disable the hardware watchdog during bringup to prevent unwanted resets */
++	reg = readl(wdt_base + WDT_MODE);
++	reg &= ~WDT_MODE_EN;
++	reg |= WDT_MODE_KEY;
++	iowrite32(reg, wdt_base + WDT_MODE);
+ }
+ 
+ static int mtk_wdt_stop(struct watchdog_device *wdt_dev)

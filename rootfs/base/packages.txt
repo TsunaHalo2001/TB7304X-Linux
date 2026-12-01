@@ -1,0 +1,15 @@
+busybox-static
+ca-certificates
+dbus
+e2fsprogs
+iproute2
+iputils-ping
+kmod
+less
+nano
+openssh-server
+sudo
+systemd
+systemd-sysv
+systemd-timesyncd
+udev

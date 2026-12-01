@@ -1,0 +1,9 @@
+[Unit]
+Description=TB-7304X: save the counted battery charge every 10 minutes (crash or power loss)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
