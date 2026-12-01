@@ -2,6 +2,7 @@
 
 ## Unreleased
 First version: Linux 6.1 and Debian 12, built from source.
+- Fixed: pressing the power key before Phosh finishes starting (or without Phosh running) powered off the tablet; `systemd-logind` now ignores short power-key presses (`HandlePowerKey=ignore`).
 - Added: full-Linux partitioning and local firmware baking. `flash.py --extract-firmware` extracts the 4 proprietary Wi-Fi firmware blobs from Android's `system` partition into the gitignored `firmware/` folder (and `backup-<date>/firmware/`), `build.py` bakes them into `/lib/firmware/`, and `flash.py` backs up the stock GPT and merges `system` + `cache` + `userdata` into a single ~14.4 GB `/` partition (`--keep-android-layout` and `--restore-gpt` keep it reversible).
 - Fixed: `power-button` now finds the power key (`mtk-pmic-keys`) and touchscreen (`Goodix Capacitive TouchScreen`) by device name instead of hardcoded `/dev/input/event*` paths, so it grabs the touchscreen rather than the volume keys when the screen is off.
 - Fixed: Wi-Fi could fail to authenticate (`nl80211: key not allowed` / `WARN_ON(bss_not_found)`) when roaming or connecting on multi-AP networks. `wlan_gen2` now passes `IEEE80211_BSS_TYPE_ESS`/`IEEE80211_PRIVACY_ANY` to `cfg80211_get_bss`, preserves AP capabilities or synthesizes a minimal BSS entry when needed, releases unlinked BSS references, and passes the resolved BSS directly via `cfg80211_connect_bss`.
